@@ -1,35 +1,84 @@
 /**
  * A device that is the desktop app running in the Windows VM: Electron from
- * this checkout's source, built in the VM, and the daemon it starts, also from
- * source. It has no Explorer folder yet, so it runs the way the Mac app runs
- * from source with no Finder folder.
+ * this checkout's source, built in the VM, the daemon it starts, also from
+ * source, and the provider process behind its File Explorer folder.
+ * `explorer*` acts on that folder with ordinary file operations made in the
+ * VM, which reach the provider through Windows' Cloud Files, the path a
+ * person's File Explorer takes.
  *
  * Each start sends the checkout to the VM, uncommitted work included, and
  * rebuilds what changed, so starting the device again picks up an edit made
  * on the Mac. Calls, queries and logs go through the agent in the VM's desktop
  * session, which reaches the daemon's socket and files there.
  */
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { leaseHolder, releaseLease, takeLease } from '../desktop-lock'
 import { networkControl } from '../network'
 import { defaultSessionName, REPO_ROOT, type Session } from '../session'
 import { waitFor } from '../wait'
-import { GUEST, psQuote, VM_NAME, WindowsHost } from '../windows/host'
+import { GUEST, psQuote, TEST_USER, VM_NAME, WindowsHost } from '../windows/host'
 import { parallelsInstalled } from '../windows/vm'
 import { inputKey, snapshotWorkingTree, syncCheckout } from '../windows/sync'
+import { desktopIdentity } from './desktop'
 import { LIBRARY_QUERY, toLibrary } from './library'
 import type { Device, LibraryEntry } from './types'
 
 /**
- * What every app and daemon a Windows device starts has in its command line,
- * and nothing else in the VM does. The VM's desktop runs one device at a time
- * under the lease, so stopping a device stops everything matching it,
- * including a copy an earlier start or another checkout left running, which
- * would otherwise hold the app's single-instance lock.
+ * What Windows holds for a file in the File Explorer folder, which is what
+ * File Explorer draws the file's status icon from.
  */
-const DEVICE_PROCESSES = 'D:\\sia\\worktrees\\'
+export type ExplorerState = {
+  size: number | null
+  directory: boolean
+  /** Its bytes are not on the PC, the cloud icon. */
+  cloudOnly: boolean
+  /** Always keep on this device, the filled green circle. */
+  pinned: boolean
+  /** Free up space was chosen, so Windows may drop the bytes again. */
+  unpinned: boolean
+  /** A Cloud Files placeholder. A plain file in the folder shows sync-pending. */
+  placeholder: boolean
+  /** The tick when set, the sync-pending arrows when not. */
+  inSync: boolean
+  /**
+   * The placeholder's file identity, a line each: the item id, the content
+   * version its bytes belong to and, for a file out of sync whose bytes the
+   * daemon has, the file's inode, modified time and size as they were then,
+   * and the library that had them.
+   */
+  identity: string | null
+}
+
+/** The app, its daemon and its provider, which run from the worktree. */
+const APP_PROCESSES = 'D:\\sia\\worktrees\\'
+
+/**
+ * What every process a Windows device starts has in its command line, and
+ * nothing else in the VM does. The app and the processes it starts name the
+ * worktree they run from, and a program `holdOpen` starts names the
+ * device's folder. The VM's desktop runs one device at a time under the
+ * lease, so stopping a device stops everything matching either, including a
+ * copy an earlier start or another checkout left running, which would
+ * otherwise hold the app's single-instance lock, or a file open in the File
+ * Explorer folder, which keeps the next device's start from removing that
+ * folder.
+ */
+const DEVICE_PROCESSES = [APP_PROCESSES, `${GUEST.sessions}\\`]
 
 const LEASE_CONTEXT = `windows-${VM_NAME}`
+
+/** The identity the app runs under from source, which names its folder and its mount. */
+const IDENTITY = desktopIdentity('dev')
+
+/** Why no Windows device can run on this machine, or null when one can. */
+export async function windowsUnavailable(): Promise<string | null> {
+  if (!parallelsInstalled()) return 'Windows devices need Parallels Desktop Pro.'
+  if ((await new WindowsHost().vm.state()) === 'missing') {
+    return `There is no VM named ${VM_NAME}. Run \`bun sim windows create <iso>\` once.`
+  }
+  return null
+}
 
 /**
  * Stops whatever a Windows device left running in the VM when no session
@@ -41,13 +90,20 @@ export async function release(): Promise<string[]> {
   const host = new WindowsHost()
   if ((await host.vm.state()) !== 'running') return []
   try {
-    await host.attach()
-    const { killed } = await host.agent<{ killed: number }>('/kill', { match: DEVICE_PROCESSES })
-    return killed > 0 ? [`Sia Storage in ${VM_NAME}`] : []
+    return (await killDeviceProcesses(host)) > 0 ? [`Sia Storage in ${VM_NAME}`] : []
   } catch {
     // A VM whose agent does not answer has nothing this could stop.
     return []
   }
+}
+
+/** Stops every process `DEVICE_PROCESSES` matches, and returns how many it stopped. */
+async function killDeviceProcesses(host: WindowsHost, matches = DEVICE_PROCESSES): Promise<number> {
+  let killed = 0
+  for (const match of matches) {
+    killed += (await host.agent<{ killed: number }>('/kill', { match })).killed ?? 0
+  }
+  return killed
 }
 
 /** Everything `bun install` reads, by path prefix and name. */
@@ -61,6 +117,12 @@ function installKey(commit: string): string {
     .filter((l) => INSTALL_INPUTS.test(l.split('\t')[1] ?? ''))
   return new Bun.CryptoHasher('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
 }
+
+/** How long `holdOpen` keeps a file open when nothing releases it. */
+const HOLD_MS = 5 * 60_000
+
+/** How the program `holdOpen` starts ended, as the agent's `/exec` reports it. */
+type HeldProgram = { exitCode: number; stdout: string; stderr: string }
 
 export class WindowsDevice implements Device {
   readonly kind = 'windows' as const
@@ -85,6 +147,79 @@ export class WindowsDevice implements Device {
     return worktree
   }
 
+  /** The test account's profile folder, which holds the File Explorer folder. */
+  private readonly profile = `C:\\Users\\${TEST_USER}`
+
+  /** The app's File Explorer folder, or a path inside it. */
+  explorerPath(path = ''): string {
+    const folder = `${this.profile}\\${IDENTITY.domainDisplay}`
+    return path ? `${folder}\\${path.replace(/\//g, '\\')}` : folder
+  }
+
+  /**
+   * Unregisters the folder with Windows and deletes it, by the provider's
+   * own `remove`, so a device starts with none of what an earlier one listed
+   * or downloaded. Run while no app is, since a provider still connected to
+   * the folder keeps Windows from letting it go.
+   */
+  private async removeFolder(): Promise<void> {
+    const out = await this.runRemove()
+    // 2 leaves the folder at its name, which is deleted below.
+    if (out.exitCode !== 0 && out.exitCode !== 2) {
+      throw new Error(`Removing ${this.name}'s File Explorer folder failed: ${out.stderr.trim()}`)
+    }
+    // `remove` moves the folder to `<folder> (not uploaded)` beside it when it
+    // holds a file the library may not keep, such as one a scenario was still
+    // uploading when it ended, and a folder left at the name would have the
+    // next device's provider print `taken`. Neither belongs to the next device.
+    for (const name of await this.explorerFolders()) {
+      await this.host.agent('/file/remove', { path: `${this.profile}\\${name}` })
+    }
+  }
+
+  /** Runs the provider's `remove` on the File Explorer folder, as sign-out does. */
+  private runRemove(): Promise<{ exitCode: number; stderr: string }> {
+    return this.host.agent('/exec', {
+      command: [
+        GUEST.bun,
+        `${this.worktree}\\apps\\desktop\\native\\windows\\provider\\main.ts`,
+        'remove',
+        this.explorerPath(),
+        IDENTITY.domainId,
+      ],
+      cwd: this.worktree,
+      env: { SIA_DATA_DIR: this.dataDir },
+    })
+  }
+
+  /**
+   * Stops the app, leaving running any program `holdOpen` started, and has
+   * the provider take the File Explorer folder down as signing out does.
+   * Returns the provider's exit code, which is 2 while the folder is still at
+   * its name.
+   */
+  async takeFolderDown(): Promise<number> {
+    await this.shutDown([APP_PROCESSES])
+    return (await this.runRemove()).exitCode
+  }
+
+  /**
+   * The File Explorer folder and the folders sign-out sets aside beside it,
+   * `<folder> (not uploaded)`, then `(not uploaded 2)` and on, by name. A
+   * folder whose name only starts with the folder's, such as `<folder> Backup`,
+   * is not the device's.
+   */
+  async explorerFolders(): Promise<string[]> {
+    const { names } = await this.host.agent<{ names: string[] }>('/file/list', {
+      path: this.profile,
+    })
+    const folder = IDENTITY.domainDisplay
+    return names.filter(
+      (name) =>
+        name.startsWith(folder) && /^( \(not uploaded( \d+)?\))?$/.test(name.slice(folder.length)),
+    )
+  }
+
   /** The daemon's environment, which the CLI and the app hand on to it alike. */
   private env(networkUrl: string): Record<string, string> {
     return {
@@ -102,7 +237,8 @@ export class WindowsDevice implements Device {
    * through the agent. Over SSH the account could not follow the workspace
    * links `bun install` made, for the reason `WindowsHost.ps` gives.
    */
-  private async cli(networkUrl: string, ...args: string[]): Promise<string> {
+  async cli(...args: string[]): Promise<string> {
+    const networkUrl = await this.vmNetworkUrl()
     const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
       '/exec',
       {
@@ -192,20 +328,27 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
     await this.stop()
     // A session's device names reuse the same folder in the VM, so a new
     // device would otherwise start on an earlier one's library and account.
-    if (!this.session.state.devices[this.name]?.prepared) {
+    const first = !this.session.state.devices[this.name]?.prepared
+    if (first) {
       await this.host.mustPs(
         `if (Test-Path ${psQuote(this.dir)}) { Remove-Item -Recurse -Force ${psQuote(this.dir)} }`,
         `Clearing ${this.name}'s folder`,
       )
+    }
+    await this.build(commit)
+    // After the build, since the provider that removes the File Explorer
+    // folder runs from the worktree's source.
+    if (first) {
+      await this.removeFolder()
       await this.session.update((s) => {
         s.devices[this.name].prepared = true
       })
     }
-    await this.build(commit)
+    const served = await this.servings()
     const signedIn = await this.host.agent<{ exists: boolean }>('/stat', {
       path: `${this.dataDir}\\secrets.json`,
     })
-    if (!signedIn.exists) await this.cli(networkUrl, 'connect')
+    if (!signedIn.exists) await this.cli('connect')
     await this.host.agent('/spawn', {
       key: this.name,
       command: [
@@ -240,6 +383,7 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
           `daemon.log:\n${await read(`${this.dataDir}\\daemon.log`)}`,
       )
     })
+    await this.waitForFolder(served)
     // Recorded only once the app answers, so a start that failed partway is
     // started again by the next `up` rather than taken as current.
     await this.session.update((s) => {
@@ -301,30 +445,61 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
    * the app and anything else a device left running.
    */
   async stop(): Promise<void> {
+    await this.shutDown(DEVICE_PROCESSES)
+  }
+
+  /** Shuts the daemon down as `stop` says, then stops the processes `matches` names. */
+  private async shutDown(matches: string[]): Promise<void> {
     // The match spans every session's processes, and a session still waiting
     // for the lease would stop the one using the VM.
     if (!this.holdsLease() || !(await this.vmRunning())) return
     // The daemon closes its pipe before it finishes its uploads and closes its
     // database, so a ping that fails does not yet mean it can be killed. Its
     // process exiting does, and the lock file holds its pid.
-    const lock = await this.host.agent<{ text: string }>('/read', {
-      path: `${this.dataDir}\\daemon.lock`,
-    })
-    const pid = Number.parseInt(lock.text, 10)
+    const pid = await this.daemonPid()
     await this.ipc('shutdown', {}, 5_000).catch(() => {})
-    if (pid > 0) {
+    if (pid !== null) {
       await waitFor(
         `${this.name} daemon to exit`,
         async () => !(await this.host.agent<{ alive: boolean }>('/alive', { pid })).alive,
         { timeoutMs: 15_000, intervalMs: 500 },
       ).catch(() => {})
     }
-    await this.host.agent('/kill', { match: DEVICE_PROCESSES })
+    await killDeviceProcesses(this.host, matches)
   }
 
   async kill(): Promise<void> {
     if (!this.holdsLease() || !(await this.vmRunning())) return
-    await this.host.agent('/kill', { match: DEVICE_PROCESSES })
+    await killDeviceProcesses(this.host)
+  }
+
+  /** The pid the daemon's lock file holds, or null when it holds none. */
+  async daemonPid(): Promise<number | null> {
+    const lock = await this.host.agent<{ text: string }>('/read', {
+      path: `${this.dataDir}\\daemon.lock`,
+    })
+    const pid = Number.parseInt(lock.text, 10)
+    return pid > 0 ? pid : null
+  }
+
+  /**
+   * Kills the daemon and leaves the app and its provider running, as a
+   * daemon that crashed does, and returns once its process is gone. The app
+   * starts another.
+   */
+  async killDaemon(): Promise<void> {
+    const pid = await this.daemonPid()
+    const alive = async (p: number) =>
+      (await this.host.agent<{ alive: boolean }>('/alive', { pid: p })).alive
+    if (pid === null || !(await alive(pid))) {
+      throw new Error(`${this.name} has no daemon running to kill`)
+    }
+    const { killed } = await this.host.agent<{ killed: number }>('/kill', { pid })
+    if (killed !== 1) throw new Error(`The agent did not kill ${this.name}'s daemon, pid ${pid}`)
+    await waitFor(`${this.name} daemon to die`, async () => !(await alive(pid)), {
+      timeoutMs: 5_000,
+      intervalMs: 100,
+    })
   }
 
   /** Whether the app runs and its daemon answers. */
@@ -339,12 +514,10 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
   }
 
   async call<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
-    await this.host.attach()
     return (await this.ipc(`ds:${method.split('.').join(':')}`, { args })) as T
   }
 
   async sql<T = Record<string, unknown>>(query: string, ...params: unknown[]): Promise<T[]> {
-    await this.host.attach()
     const { rows } = await this.host.agent<{ rows: T[] }>('/sql', {
       path: `${this.dataDir}\\data.db`,
       query,
@@ -354,14 +527,18 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
   }
 
   /**
-   * Stops the app, deletes the device's folder in the VM and frees the VM's
+   * Closes every file `holdOpen` holds, then stops the app, removes its File
+   * Explorer folder, deletes the device's folder in the VM and frees the VM's
    * desktop for the next session, when this session holds it.
    */
   async dispose(): Promise<void> {
+    // Windows will not delete a folder with a file in it held open.
+    for (const path of [...this.holds.keys()]) await this.release(path).catch(() => {})
     if (this.holdsLease()) {
       try {
         await this.stop().catch(() => {})
         if (await this.vmRunning()) {
+          await this.removeFolder().catch(() => {})
           await this.host
             .mustPs(
               `if (Test-Path ${psQuote(this.dir)}) { Remove-Item -Recurse -Force ${psQuote(this.dir)} }`,
@@ -378,6 +555,235 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
     })
   }
 
+  /** Names in a directory of the File Explorer folder. */
+  async explorerList(dir = ''): Promise<string[]> {
+    const { names } = await this.host.agent<{ names: string[] }>('/file/list', {
+      path: this.explorerPath(dir),
+    })
+    return names
+  }
+
+  /** Reads a file through File Explorer's folder, which downloads it first when it is not on the PC. */
+  async explorerRead(path: string, timeoutMs = 120_000): Promise<Uint8Array> {
+    const bytes = await this.host.agent<ArrayBuffer>(
+      '/file/read',
+      { path: this.explorerPath(path) },
+      timeoutMs,
+    )
+    return new Uint8Array(bytes)
+  }
+
+  /**
+   * The SHA-256 of a file read through the folder in the VM, for a file too
+   * large to bring to this Mac to hash.
+   */
+  async explorerHash(path: string, timeoutMs = 10 * 60_000): Promise<string> {
+    const { sha256 } = await this.host.agent<{ sha256: string }>(
+      '/file/hash',
+      { path: this.explorerPath(path) },
+      timeoutMs,
+    )
+    return sha256
+  }
+
+  /** The bytes the VM's `C:` drive has written since it started, by Windows' own counter. */
+  async diskWritten(): Promise<number> {
+    const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
+      '/exec',
+      {
+        command: [
+          'powershell.exe',
+          '-NoProfile',
+          '-Command',
+          "(Get-CimInstance Win32_PerfRawData_PerfDisk_LogicalDisk | Where-Object Name -eq 'C:').DiskWriteBytesPersec",
+        ],
+      },
+    )
+    const count = out.stdout.trim()
+    if (out.exitCode !== 0 || !/^\d+$/.test(count)) {
+      throw new Error(
+        `Reading the write counter of ${VM_NAME}'s C: drive failed: ${out.stderr.trim() || `it printed "${count}"`}`,
+      )
+    }
+    return Number(count)
+  }
+
+  async explorerWrite(path: string, bytes: Uint8Array): Promise<void> {
+    await this.host.agent('/file/write', {
+      path: this.explorerPath(path),
+      base64: Buffer.from(bytes).toString('base64'),
+    })
+  }
+
+  async explorerRename(from: string, to: string): Promise<void> {
+    await this.host.agent('/file/rename', {
+      from: this.explorerPath(from),
+      to: this.explorerPath(to),
+    })
+  }
+
+  async explorerRemove(path: string): Promise<void> {
+    await this.host.agent('/file/remove', { path: this.explorerPath(path) })
+  }
+
+  /** Deletes a file in the folder as File Explorer's Delete does, by moving it to the Recycle Bin. */
+  async explorerRecycle(path: string): Promise<void> {
+    const out = await this.host.agent<{ exitCode: number; stderr: string }>('/exec', {
+      command: [
+        'powershell.exe',
+        '-NoProfile',
+        '-Command',
+        `$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName Microsoft.VisualBasic
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:SIM_FILE, 'OnlyErrorDialogs', 'SendToRecycleBin')`,
+      ],
+      env: { SIM_FILE: this.explorerPath(path) },
+    })
+    if (out.exitCode !== 0) {
+      throw new Error(`Moving ${path} to the Recycle Bin failed: ${out.stderr.trim()}`)
+    }
+  }
+
+  /** The programs `holdOpen` started, by the path each holds, with the file that ends it. */
+  private readonly holds = new Map<string, { done: Promise<HeldProgram>; release: string }>()
+
+  /**
+   * Opens a file in the folder for reading and holds it open, sharing reads
+   * and nothing else, as a program does that lets nobody rename or delete
+   * the file it works on. Returns once the file is open. `release` closes it.
+   */
+  async holdOpen(path: string): Promise<void> {
+    if (this.holds.has(path)) throw new Error(`${path} is already held open on ${this.name}`)
+    // Downloaded first, so that opening it does not wait on a fetch.
+    await this.explorerRead(path)
+    const mark = `${this.dir}\\held-${crypto.randomUUID()}`
+    const release = `${mark}-release`
+    // The two paths are in the script rather than its environment, so the
+    // program's command line names the device's folder and stopping the
+    // device ends it, even once the process that started it is gone.
+    const done = this.host.agent<HeldProgram>(
+      '/exec',
+      {
+        command: [
+          'powershell.exe',
+          '-NoProfile',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'
+$file = [IO.File]::Open($env:SIM_FILE, 'Open', 'Read', 'Read')
+Set-Content -Path ${psQuote(mark)} -Value 1
+while (-not (Test-Path ${psQuote(release)})) { Start-Sleep -Milliseconds 200 }
+$file.Close()`,
+        ],
+        env: { SIM_FILE: this.explorerPath(path) },
+        timeoutMs: HOLD_MS,
+      },
+      HOLD_MS + 10_000,
+    )
+    const ended: { out?: HeldProgram } = {}
+    done.then(
+      (out) => {
+        ended.out = out
+      },
+      (e: unknown) => {
+        ended.out = { exitCode: -1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }
+      },
+    )
+    this.holds.set(path, { done, release })
+    const failed = async (why: string) => {
+      this.holds.delete(path)
+      // Ends a program that opens the file after this gives up on it.
+      await this.host.agent('/file/write', { path: release, base64: '' }).catch(() => {})
+      return new Error(`Holding ${path} open on ${this.name} failed: ${why}`)
+    }
+    const deadline = Date.now() + 60_000
+    while (!(await this.host.agent<{ exists: boolean }>('/stat', { path: mark })).exists) {
+      if (ended.out) {
+        throw await failed(
+          ended.out.stderr.trim() || `PowerShell exited with ${ended.out.exitCode}`,
+        )
+      }
+      if (Date.now() > deadline) throw await failed('the file was not open within a minute')
+      await Bun.sleep(500)
+    }
+  }
+
+  /**
+   * Closes a file `holdOpen` opened, and returns once the program holding it
+   * has ended. Throws when it ended in failure, with PowerShell's error.
+   */
+  async release(path: string): Promise<void> {
+    const held = this.holds.get(path)
+    if (!held) return
+    this.holds.delete(path)
+    await this.host.agent('/file/write', { path: held.release, base64: '' })
+    const out = await held.done
+    if (out.exitCode !== 0) {
+      throw new Error(
+        `The program holding ${path} open on ${this.name} exited with ${out.exitCode}: ${out.stderr.trim()}`,
+      )
+    }
+  }
+
+  /** What File Explorer shows for each file, read through the agent in one call. */
+  async explorerStates(paths: string[]): Promise<ExplorerState[]> {
+    const { states } = await this.host.agent<{
+      states: ({ path: string; exists: false } | (ExplorerState & { path: string; exists: true }))[]
+    }>('/file/state', { paths: paths.map((p) => this.explorerPath(p)) })
+    return states.map((state, i) => {
+      if (!state.exists)
+        throw new Error(`${paths[i]} is not in ${this.name}'s File Explorer folder`)
+      const { path: _path, exists: _exists, ...rest } = state
+      return rest
+    })
+  }
+
+  /** What File Explorer shows for a file: its size, where its bytes are, its pin and its sync icon. */
+  async explorerState(path: string): Promise<ExplorerState> {
+    return (await this.explorerStates([path]))[0]
+  }
+
+  /**
+   * Chooses a command from the menu File Explorer shows for a file, by the
+   * name the menu gives it, and fails when the menu has none by that name.
+   * The shell runs the command on the calling thread's message loop, so the
+   * script keeps one going for two seconds.
+   */
+  private async chooseFromMenu(path: string, command: string): Promise<void> {
+    const target = this.explorerPath(path)
+    const out = await this.host.agent<{ exitCode: number; stderr: string }>('/exec', {
+      command: [
+        'powershell.exe',
+        '-NoProfile',
+        '-Command',
+        `$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$file = Get-Item -LiteralPath $env:SIM_FILE
+$verb = (New-Object -ComObject Shell.Application).Namespace($file.DirectoryName).ParseName($file.Name).Verbs() |
+  Where-Object Name -eq $env:SIM_COMMAND
+if (-not $verb) { throw "File Explorer's menu has no $env:SIM_COMMAND for this file" }
+$verb.DoIt()
+$end = (Get-Date).AddSeconds(2)
+while ((Get-Date) -lt $end) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }`,
+      ],
+      env: { SIM_FILE: target, SIM_COMMAND: command },
+    })
+    if (out.exitCode !== 0) {
+      throw new Error(
+        `Choosing "${command}" from File Explorer's menu for ${path} failed: ${out.stderr.trim()}`,
+      )
+    }
+  }
+
+  /** Chooses Free up space for a file in File Explorer's menu. */
+  async freeUpSpace(path: string): Promise<void> {
+    await this.chooseFromMenu(path, 'Free up space')
+  }
+
+  /** Chooses Always keep on this device for a file in File Explorer's menu. */
+  async keepOnDevice(path: string): Promise<void> {
+    await this.chooseFromMenu(path, 'Always keep on this device')
+  }
+
   async addFile(): Promise<{ id: string; name: string }> {
     throw new Error(
       `Adding a file from this Mac to ${this.name} in the Windows VM is not built yet`,
@@ -390,20 +796,65 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
 
   /** The daemon's log, as `logs` reads a Mac desktop device's. The app's is `appLog`. */
   async logs(lines = 50): Promise<string> {
-    await this.host.attach()
     const path = `${this.dataDir}\\daemon.log`
     return (await this.host.agent<{ text: string }>('/read', { path, lines })).text
   }
 
   /** The Electron app's own log, beside the daemon's in its data directory. */
   async appLog(lines = 50): Promise<string> {
-    await this.host.attach()
     return (
       await this.host.agent<{ text: string }>('/read', {
         path: `${this.dataDir}\\desktop.log`,
         lines,
       })
     ).text
+  }
+
+  /** How many times the provider has logged that it serves the folder. */
+  private async servings(): Promise<number> {
+    const { text } = await this.host.agent<{ text: string }>('/read', {
+      path: `${this.dataDir}\\provider.log`,
+    })
+    return text.split('\n').filter((line) => /\[provider\] serving\b/.test(line)).length
+  }
+
+  /**
+   * Waits until the provider started after `served` of its `serving` lines
+   * serves the folder, and the app has told the daemon of it. A file saved in
+   * the folder before that goes nowhere, or to a daemon that does not yet
+   * record what File Explorer holds. The daemon keeps the folder it was told
+   * of across a restart, so that alone says nothing about this provider.
+   */
+  async waitForFolder(served: number, timeoutMs = 60_000): Promise<void> {
+    await waitFor(
+      `${this.name}'s File Explorer folder`,
+      async () =>
+        (await this.call('settings.getMount')) !== null && (await this.servings()) > served,
+      { timeoutMs, intervalMs: 500 },
+    )
+  }
+
+  /** The provider's log, beside the daemon's, which says what it did with the folder. */
+  async providerLog(lines = 50): Promise<string> {
+    return (
+      await this.host.agent<{ text: string }>('/read', {
+        path: `${this.dataDir}\\provider.log`,
+        lines,
+      })
+    ).text
+  }
+
+  /**
+   * Opens the File Explorer folder in an Explorer window, in front of the
+   * app, so a screenshot shows each file's status icon. The VM is a test
+   * machine with nothing else on its screen.
+   */
+  async show(): Promise<string> {
+    await this.host.agent('/spawn', {
+      key: `${this.name}:explorer`,
+      command: ['explorer.exe', this.explorerPath()],
+    })
+    return `${this.name}'s File Explorer folder is open in ${VM_NAME}. \`device screenshot ${this.name} <file>\` captures it.`
   }
 
   /**
@@ -417,7 +868,6 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
       throw new Error(`${VM_NAME} is not running, so there is no screen to capture`)
     }
     try {
-      await this.host.attach()
       const png = await this.host.agent<ArrayBuffer>('/screenshot', {}, 30_000)
       writeFileSync(path, new Uint8Array(png))
     } catch {
@@ -425,7 +875,53 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
     }
   }
 
+  /**
+   * The app's, the provider's and the daemon's logs, a copy of the app's
+   * database, and the folder's top level as text, each entry with what File
+   * Explorer shows for it. Each is asked of the agent at once, so one that
+   * hangs holds up none of the others.
+   */
   async captureMore(dir: string): Promise<void> {
-    writeFileSync(`${dir}/desktop.log`, await this.appLog(500).catch(() => ''))
+    const text = (name: string, read: () => Promise<string>) =>
+      read()
+        .catch(() => '')
+        .then((value) => writeFileSync(join(dir, name), value))
+    const explorer = async () => {
+      let entries: unknown
+      try {
+        const names = await this.explorerList()
+        const states = await this.explorerStates(names)
+        entries = names.map((name, i) => ({ name, ...states[i] }))
+      } catch (e) {
+        entries = { error: e instanceof Error ? e.message : String(e) }
+      }
+      writeFileSync(join(dir, 'explorer.json'), `${JSON.stringify(entries, null, 2)}\n`)
+    }
+    const database = async () => {
+      const bytes = await this.host.agent<ArrayBuffer>('/sql/snapshot', {
+        path: `${this.dataDir}\\data.db`,
+      })
+      writeFileSync(join(dir, 'data.db'), new Uint8Array(bytes))
+    }
+    await Promise.allSettled([
+      text('desktop.log', () => this.appLog(500)),
+      text('provider.log', () => this.providerLog(500)),
+      text('daemon.log', () => this.logs(500)),
+      explorer(),
+      database(),
+    ])
+  }
+
+  /**
+   * Keeps the logs, the database and the folder's state for a failed run,
+   * since the device's folder in the VM is deleted when the device is handed
+   * back. The screenshot is taken beside the rest, so a hung agent request
+   * cannot use up the runner's time for keeping evidence before it.
+   */
+  async preserve(dir: string): Promise<void> {
+    // Another session's device is what the VM runs then.
+    if (!this.holdsLease() || !(await this.vmRunning())) return
+    mkdirSync(dir, { recursive: true })
+    await Promise.allSettled([this.captureMore(dir), this.screenshot(join(dir, 'screen.png'))])
   }
 }
