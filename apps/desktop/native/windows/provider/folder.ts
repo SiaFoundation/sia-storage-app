@@ -1,43 +1,57 @@
 /*
  * The library's folder in File Explorer: what it holds, and what to do about
- * each change to the library and each thing Windows or the daemon asks.
+ * each change to it from either side.
  *
  * It does what the File Provider extension does on macOS, in the shape
- * Windows asks for. The library arrives as items the daemon lists and as its
- * change feed, and each one becomes a placeholder, a move, a new version or a
- * removal in the folder. Windows calls back about a placeholder that was
- * read, opened, closed or dehydrated, and a file pinned or freed in Explorer
- * shows as a change to its path. And the daemon asks over its mount link for
- * files to be dehydrated, handed back or listed. No file is handed back,
- * since that is a save, which is not sent yet.
+ * Windows asks for. The library's side arrives as items the daemon lists and
+ * as its change feed, and each one becomes a placeholder, a move, a new
+ * version or a removal in the folder. The folder's side arrives three ways.
+ * Windows calls back about a placeholder that was read, opened, closed,
+ * renamed, deleted or dehydrated. A path that changed on disk is examined,
+ * which finds a file created or saved there, one moved out, and one pinned or
+ * freed in Explorer. And the daemon asks over its mount link for files to be
+ * dehydrated, handed back or listed.
  *
  * Nothing is kept between runs. A placeholder's identity holds the item id,
- * the content version its bytes belong to and, while that version has not
- * uploaded, what tells its bytes from a save and which library the daemon
- * had them in, so `refresh` rebuilds everything from the folder and the
- * daemon's list. Bytes that have not uploaded count as the daemon's only in
- * the library that had them. A library that replaced it, as any reset does,
- * never had them, so to it they are a save, which the folder keeps.
- *
- * Not handled yet: what is done to the folder's own files. A file or folder
- * made there, a save, a rename, a move and a delete do not reach the library,
- * and a file saved there keeps its bytes when the library moves on. A
- * placeholder renamed, moved or deleted there is put back by the next rebuild.
+ * the content version its bytes belong to and, while the file is out of
+ * sync, what tells its bytes from a save, and Windows marks a file not
+ * in sync when it is written to, so `refresh` rebuilds everything from the
+ * folder and the daemon's list. That cannot tell which side renamed or
+ * deleted something while the provider or the daemon was not running, so the
+ * library's name and place win, and a file deleted here then comes back. A
+ * save or a new file made in that time is sent.
+ * A file's identity also names the library that had its bytes, which count
+ * as the daemon's only there. A library that replaced it, as any reset does,
+ * never had them, so to it they are a save, which the folder sends.
  *
  * An item is left out of the folder when Windows cannot hold its name, when
  * its name holds a path separator, or when another item or a file made here
- * already has its path, including by a name that differs only in case, and
- * so is everything in a folder that is left out. Two
- * items the library gave each other's paths both keep the path they had. A
- * file added to the library on this PC outside the folder cannot be read here
- * until it has uploaded. A folder the library moved while a program holds a
- * file in it open stays where it is until the next rebuild. A save that keeps
- * a file's number, size and time is not seen while the file's version has
- * not uploaded, when Windows has no mark of its own left to show it. Nor is
- * one made to any file in the instant between the check for a save and the
- * file's removal when the library drops it.
- * Signing out, and a reset of the library, take the folder down as
- * `teardown.ts` says.
+ * already has its path, including by a name that differs only in case, and so
+ * is everything in a folder that is left out. Two items the library gave each
+ * other's paths both keep the path they had. A rename or a delete whose call
+ * to the daemon fails is not tried again, so the next change to the item or
+ * the next rebuild puts the library's name back or brings the file back. So
+ * does a rename to a path over 1,023 characters from the drive's root, which
+ * its callback cannot carry. A file put back from the Recycle Bin once the
+ * daemon was told of its delete is taken back out of the library's trash by
+ * the version it holds. Where the trash no longer holds that version, it is
+ * sent as a new file, or removed where its bytes are not on this PC. A file
+ * put back from the Recycle Bin while the provider is not running is removed
+ * again at the next start, since that looks the same as a file another device
+ * deleted while this PC was off. Its bytes are gone only if the library's
+ * trash no longer holds it. A backup a program leaves of a file it saved by
+ * swapping a new one in is sent as a new file if it is still there a moment
+ * later. A path the file system holds and Windows cannot name is left as it
+ * is. A file added to the library on this PC outside the folder cannot be
+ * read here until it has uploaded. A folder the library moved while a program
+ * holds a file in it open stays where it is until the next rebuild. A save
+ * that keeps a file's number, size and time is not seen while the file's
+ * version has not uploaded, when Windows has no mark of its own left to show
+ * it. Nor is one made to any file in the instant between the check for a save
+ * and the file's removal when the library drops it. Signing out, and a reset
+ * of the library, take the folder down as `teardown.ts` says. A program's lock and temporary files (`~$*`, `*.tmp`),
+ * a browser's download in progress (`*.crdownload`, `*.part`) and Explorer's
+ * own files (`desktop.ini`, `Thumbs.db`) stay on this PC.
  */
 import {
   existsSync,
@@ -50,12 +64,15 @@ import {
   rmSync,
   statSync,
 } from 'node:fs'
-import { dirname, join, sep } from 'node:path'
+import { copyFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import {
   type ProviderChanges,
   type ProviderItem,
   type ProviderPage,
   type ProviderRangeResult,
+  type ProviderWriteResult,
+  parseDirectoryProviderId,
   WORKING_SET_ID,
 } from '@siastorage/core/types'
 import { anchorLibrary } from '@siastorage/core/app/providerAnchor'
@@ -90,6 +107,19 @@ type Entry = {
   dropped?: true
 }
 
+/** A file's rename or delete that the daemon has not been told of yet. */
+type Change = {
+  entry: Entry
+  /** The path the file left. */
+  rel: string
+  /** Where a rename put it. */
+  to?: string
+  /** Deleted, outright or after the rename. */
+  gone: boolean
+  /** When the daemon is told, in milliseconds since 1970. */
+  due: number
+}
+
 export type FolderOptions = {
   /** The sync root. */
   root: string
@@ -98,15 +128,27 @@ export type FolderOptions = {
   cloud: CloudFiles
   /** Calls a method of the daemon's `app.provider`. */
   daemon<T = unknown>(method: string, ...args: unknown[]): Promise<T>
+  /** How long a file's rename or delete waits before the daemon is told. Shortened by tests. */
+  renameHoldMs?: number
 }
 
 /**
+ * A program that saves by swapping files renames the original to a backup
+ * name, then renames the new file to the original's. The second rename can
+ * come after the first one's callback, and with nothing at the old path the
+ * first reads as the user renaming the file. A program that deletes the
+ * original and then moves the new file into place reads as a delete the same
+ * way, so a file's delete waits as long.
+ */
+const RENAME_HOLD_MS = 2_000
+
+/**
  * What a placeholder's identity holds, a line each: the item id, the content
- * version its bytes belong to, and for a file whose version has not uploaded,
- * its `signature` when the daemon had those bytes and the library, by
- * `anchorLibrary`, that had them. Such a file is made not in sync, the mark
- * Windows also gives one written to since, and the signature is what tells
- * the two apart after a restart.
+ * version its bytes belong to, and for a file out of sync, its `signature`
+ * when the daemon had those bytes and the library, by `anchorLibrary`, that
+ * had them. A file whose version has not uploaded is made not in sync, the
+ * mark Windows also gives one written to since, and the signature is what
+ * tells the two apart after a restart.
  */
 function parseIdentity(text: string): {
   id: string
@@ -155,6 +197,20 @@ function placeholder(
 export function signature(path: string): string {
   const stat = statSync(path, { bigint: true })
   return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+}
+
+/**
+ * A program's lock and temporary files, a browser's download in progress,
+ * which takes its real name once it is whole, and the files Explorer keeps in
+ * a folder for itself.
+ */
+function scratch(name: string): boolean {
+  const lower = name.toLowerCase()
+  return (
+    lower.startsWith('~$') ||
+    ['.tmp', '.crdownload', '.part'].some((end) => lower.endsWith(end)) ||
+    ['desktop.ini', 'thumbs.db'].includes(lower)
+  )
 }
 
 /**
@@ -263,7 +319,13 @@ export function prune(
 /** Lets what waits on the event loop run: a callback from Windows, a frame from the daemon. */
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions) {
+export function createFolder({
+  root,
+  handoffDir,
+  cloud,
+  daemon,
+  renameHoldMs = RENAME_HOLD_MS,
+}: FolderOptions) {
   /**
    * The library of the last rebuild, by `anchorLibrary`, which the change
    * feed's pages come from too. Null before the first and from `detach` to
@@ -343,6 +405,15 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
   }
 
   function index(entry: Entry): void {
+    // A file sent at a rebuild can be given the id of an entry found at a
+    // program's backup copy, whose path then no longer names the item. The
+    // copy is then examined as a backup, whichever of the two the scan met
+    // first.
+    const before = byId.get(entry.id)
+    if (before && before !== entry) {
+      unplace(before)
+      examineSoon(before.rel)
+    }
     byId.set(entry.id, entry)
     place(entry)
   }
@@ -371,6 +442,59 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     const parent = byId.get(item.parentId)
     // A folder the library dropped takes nothing new while it waits to be removed.
     return parent && !parent.dropped ? join(parent.rel, item.name) : null
+  }
+
+  /** The id of the folder holding `rel`, sending the daemon a folder it has not heard of. */
+  async function parentId(rel: string): Promise<string | null> {
+    const parent = dirname(rel)
+    if (parent === '.') return null
+    if (!byRel.has(key(parent))) await examine(parent)
+    const entry = byRel.get(key(parent))
+    if (!entry) throw new Error('The folder holding the file is not in the library')
+    if (entry.dropped) await revive(entry)
+    return entry.id
+  }
+
+  /** Makes a folder the library dropped a library folder again, for a file made or saved in it. */
+  async function revive(entry: Entry): Promise<void> {
+    const item = await daemon<ProviderItem>(
+      'create',
+      await parentId(entry.rel),
+      basename(entry.rel),
+      'dir',
+    )
+    byId.delete(entry.id)
+    entry.id = item.id
+    entry.dropped = undefined
+    byId.set(item.id, entry)
+    cloud.update(abs(entry.rel), placeholder(item))
+    logger.info('folder', 'added', { id: item.id })
+  }
+
+  function forget(entry: Entry): void {
+    for (const gone of withInside(entry)) {
+      byId.delete(gone.id)
+      unplace(gone)
+    }
+  }
+
+  /**
+   * Runs `send` with a copy of the file in the handoff folder. The daemon
+   * takes the copy when it accepts the bytes, and one it did not take is
+   * removed. The copy runs off this thread, which serves Explorer's reads of
+   * other files meanwhile.
+   */
+  async function staged<T>(path: string, send: (copy: string) => Promise<T>): Promise<T> {
+    // A path the folder indexed can lead through a junction made since, and
+    // its bytes are not the library's.
+    if (!inside(path)) throw new Error('The file is reached through a link to outside the folder')
+    const copy = join(handoffDir, crypto.randomUUID())
+    await copyFile(path, copy)
+    try {
+      return await send(copy)
+    } finally {
+      rmSync(copy, { force: true })
+    }
   }
 
   /**
@@ -455,6 +579,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     const rel = relOf(item)
     if (rel === null) return
     const entry = byId.get(item.id)
+    // A file deleted here, whose trash is queued.
+    if (!entry && queue.some((change) => change.entry.id === item.id)) return
     if (!entry) {
       if (!inside(dirname(abs(rel)))) {
         throw new Error('The library put a file behind a link to outside the folder')
@@ -462,7 +588,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       if (!cloud.create(abs(rel), placeholder(item))) {
         const there = byRel.get(key(rel))
         if (item.kind === 'dir' && there?.directory && there.dropped) return adopt(there, item, rel)
-        // An item that has yet to leave the path, or a file made here.
+        // An item that has yet to leave the path, or a file made here that
+        // has not been sent yet or is not one that is sent.
         throw new Occupied('Something is still at the path of a new item')
       }
       const made = {
@@ -481,7 +608,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     // The library has the item again.
     entry.dropped = undefined
     let vacated: string | undefined
-    if (entry.rel !== rel) {
+    // A rename made here and not sent yet wins over the name it replaces.
+    if (entry.rel !== rel && !queued(entry)) {
       const from = entry.rel
       const there = byRel.get(key(rel))
       const own = parseIdentity(cloud.placeholder(abs(rel))?.identity ?? '').id === entry.id
@@ -605,8 +733,9 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     // Read before `unsent` looks. Read after, a file in sync that was saved
     // to in between would pass for one whose version has not uploaded.
     const held = cloud.placeholder(path)
-    // A file saved here keeps its bytes.
-    if (unsent(entry)) return
+    // A save made here goes to the daemon first, which orders the two
+    // versions and answers with the one the file should hold.
+    if (unsent(entry)) return save(entry)
     if (!inside(path)) return
     const before = cloud.attributes(path)
     if (!before || !held) return
@@ -653,10 +782,110 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     if (before.pinned) cloud.hydrate(path)
   }
 
+  /** Sends the file's bytes to the daemon as a new version. */
+  async function save(entry: Entry): Promise<void> {
+    const path = abs(entry.rel)
+    // A file whose bytes left the PC before its turn holds nothing to send,
+    // and copying it would have Windows fetch them back from the daemon.
+    if (!cloud.attributes(path)?.hydrated) return
+    // Sent to no library: the daemon answering can hold another, and the
+    // next rebuild's scan sends what is left out of sync.
+    if (library === null) return
+    const sent = signature(path)
+    const item = await staged(path, (copy) =>
+      daemon<ProviderWriteResult>('write', entry.id, copy, entry.version),
+    )
+    // The bytes are the version the file started from, unedited, and another
+    // device's version replaced it since, as when the daemon asks for a file
+    // back. The daemon keeps the newer one, and the file takes it.
+    if (item.stale) {
+      entry.sent = sent
+      const same = signature(path) === sent
+      // The daemon has these bytes, as the version the file started from,
+      // which may not have uploaded. Out of sync with that named, the file
+      // keeps them until `replace` gives it the newer version, and is not
+      // taken for a save to send again. A file a program saved by replacing
+      // it is a plain one, which takes no version until it is the item's
+      // placeholder again. One written to since is the next save.
+      const identity = [entry.id, entry.version, sent, library ?? ''].join('\n')
+      if (!cloud.placeholder(path)) cloud.convert(path, identity, false)
+      else if (same) cloud.update(path, { ...placeholder(item), identity, inSync: false })
+      return replace(entry, item)
+    }
+    entry.version = item.contentVersion
+    entry.newer = undefined
+    entry.sent = sent
+    mark(path, item, sent)
+    logger.info('folder', 'saved', { id: entry.id })
+  }
+
+  /**
+   * Makes the file at `path` the item's placeholder. `sent` is the file's
+   * signature when its bytes were read for the daemon. A file written to
+   * since is left out of sync, and that write is the next save.
+   */
+  function mark(path: string, item: ProviderItem, sent: string): void {
+    const next = placeholder(item, item.uploaded && signature(path) === sent, sent, library ?? '')
+    // A file a program saved by replacing it is a plain one.
+    if (cloud.placeholder(path)) cloud.update(path, next)
+    else cloud.convert(path, next.identity, next.inSync)
+  }
+
+  /** Sends a file or folder made in the folder to the daemon. */
+  async function add(rel: string, directory: boolean): Promise<void> {
+    // As for `save`.
+    if (library === null) return
+    const path = abs(rel)
+    // After what is queued, before anything claims a name, its folder too.
+    // The daemon takes a new file at a name it still has a renamed or deleted
+    // file at for a new version of that file.
+    await drain(true)
+    // Sent while it waited, as a save swapped in or as the folder a rename
+    // into it needed.
+    if (byRel.has(key(rel))) return
+    const parent = await parentId(rel)
+    // Sending the folder first examines what is in it, this file too.
+    if (byRel.has(key(rel))) return
+    const sent = signature(path)
+    const create = (...file: string[]) =>
+      daemon<ProviderItem>('create', parent, basename(rel), directory ? 'dir' : 'file', ...file)
+    const item = directory ? await create() : await staged(path, create)
+    const entry = { id: item.id, rel, directory, version: item.contentVersion, sent }
+    // Indexed before anything else can fail, or the item would stay in the
+    // library with no entry, and the next change would bring the file back.
+    index(entry)
+    logger.info('folder', 'added', { id: item.id })
+    // Deleted while the daemon was taking it.
+    if (cloud.attributes(path) === null && !existsSync(path)) return trash(entry)
+    mark(path, item, sent)
+  }
+
+  /** Tells the daemon a file or folder was deleted here or moved out of the folder. */
+  async function trash(entry: Entry): Promise<void> {
+    if (entry.directory) {
+      // After what is queued. The daemon trashes with a folder every file it
+      // still has in it, one moved out a moment ago among them.
+      await drain(true)
+      forget(entry)
+      await daemon('trash', entry.id)
+      return logger.info('folder', 'trashed', { id: entry.id })
+    }
+    forget(entry)
+    const renamed = queue.filter((change) => change.entry === entry).at(-1)
+    // A program can save by deleting the original before it moves the new
+    // file into place, so a file's trash waits as a rename does, and a file
+    // at its path in that time is a save of it.
+    if (!renamed) return enqueue(entry, entry.rel)
+    // A backup the program deletes once it has swapped the new file in. The
+    // delete takes the place of the file's last rename, and goes only if
+    // nothing takes the file's.
+    renamed.gone = true
+  }
+
   /**
    * Acts on what has happened to an entry's file. Applies the item that
-   * waited for a program to close it, fetches a file pinned in Explorer, and
-   * frees one Explorer asked to free.
+   * waited for a program to close it, sends a save, fetches a file pinned in
+   * Explorer, and frees one Explorer asked to free.
    */
   async function settle(entry: Entry): Promise<void> {
     const path = abs(entry.rel)
@@ -675,7 +904,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
         if (!early.has(item.id)) early.set(item.id, item)
       })
       if (left) await retire([left])
-    } else if (attributes.pinned && !attributes.hydrated) cloud.hydrate(path)
+    } else if (unsent(entry)) await save(entry)
+    else if (attributes.pinned && !attributes.hydrated) cloud.hydrate(path)
     // Free up space in Explorer marks the file unpinned and leaves removing
     // its bytes to the provider. Windows refuses it for a file out of sync,
     // which is every one whose bytes have not uploaded.
@@ -684,33 +914,113 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     }
   }
 
-  /** Acts on a path that changed, which is how a file pinned or freed in Explorer shows. */
+  /** Acts on whatever is at a path that changed. `rel` is under the root. */
   async function examine(rel: string): Promise<void> {
+    // As for `save`: the next rebuild's scan examines every path.
+    if (library === null) return
+    const path = abs(rel)
     const entry = byRel.get(key(rel))
-    if (entry && !entry.dropped) return settle(entry)
+    const attributes = cloud.attributes(path)
+    // Windows cannot name every path the file system holds, and its word
+    // alone that nothing is there would trash the item on every device.
+    const there = attributes !== null || existsSync(path)
+    // What stays of an item the library dropped is not a change made here.
+    // A change to it can be what lets it go, or a save that makes it a new file.
+    if (entry?.dropped) return retireSoon(rel)
+    // An entry with no file was deleted or moved out of the folder. A
+    // delete's callback and the watch lead here, and the callback for a move
+    // out of the folder trashes the item itself.
+    if (entry) return there ? settle(entry) : trash(entry)
     // A program's own file can be all that kept a folder the library
     // dropped, and Windows makes no callback for one deleted.
-    retireSoon(entry ? rel : dirname(rel))
+    if (!there) return retireSoon(dirname(rel))
+    if (!attributes) return
+    // A junction or link made in the folder to somewhere else. Sending it
+    // would add a library folder for it and upload what it points at.
+    if (!within(realpathSync.native(root), path)) return
+    const held = cloud.placeholder(path)
+    if (held) {
+      const { id } = parseIdentity(held.identity)
+      const deleted = queue.find((change) => change.gone && change.entry.id === id)
+      // A file deleted here is back where it was before the daemon was told,
+      // as when the delete is undone in Explorer.
+      if (deleted && key(deleted.entry.rel) === key(rel)) {
+        index(deleted.entry)
+        // A rename the delete took the place of is still to be sent.
+        if (deleted.to) deleted.gone = false
+        else queue = queue.filter((change) => change !== deleted)
+        return settle(deleted.entry)
+      }
+      const owner = byId.get(id)
+      // A backup a program left when it saved by swapping a new file in has
+      // the item's identity, while the item's own placeholder is at its path.
+      // Its bytes are no version the library shows, so it is a new file.
+      const backup =
+        owner !== undefined &&
+        !queued(owner) &&
+        !owner.directory &&
+        key(owner.rel) !== key(rel) &&
+        attributes.hydrated &&
+        parseIdentity(cloud.placeholder(abs(owner.rel))?.identity ?? '').id === id
+      // Otherwise an entry's placeholder at a path the entry is not at was
+      // renamed, and its callback has not been handled yet.
+      if (owner && !backup) return
+      // Any other placeholder with no entry is a file `remove` kept, or a
+      // file or folder put back here from outside the folder after its
+      // delete was sent, as from the Recycle Bin. A file put back is taken
+      // back out of the library's trash by the version its bytes belong to.
+      // A folder is not, since the trash holds files and no folders. It is
+      // sent as a new folder, and each file in it is taken out of the trash
+      // as it is examined.
+      const { version, sent } = parseIdentity(held.identity)
+      const putBack = !owner && !kept.has(id) && parseDirectoryProviderId(id) === null
+      // After what is queued, as for `add`: a queued delete or rename can be
+      // what frees the name the file comes back under.
+      if (putBack) await drain(true)
+      if (putBack && byRel.has(key(rel))) return
+      const restored = putBack ? await daemon<ProviderItem | null>('restore', id, version) : null
+      if (restored) {
+        const entry: Entry = { id, rel, directory: false, version, sent }
+        if (held.inSync) entry.sent = signature(path)
+        index(entry)
+        // The library puts it back where it was deleted from, and where it
+        // was put back here is the user's choice.
+        if (restored.parentId !== (await parentId(rel)) || restored.name !== basename(rel)) {
+          await rename(entry, rel)
+        }
+        // Another device's version, taken while the file was deleted here.
+        if (restored.contentVersion !== version) entry.newer = restored
+        return settle(entry)
+      }
+      // The rest, a backup among them, are new files and folders. That
+      // includes a file whose version is no longer in the library's trash.
+      // One with no bytes has nothing to send or to read.
+      if (!owner && !attributes.hydrated) return void prune(cloud, root, path, library)
+    }
+    const directory = statSync(path).isDirectory()
+    if (!directory && scratch(basename(rel))) return
+    const swapped = swapFor(rel)
+    if (swapped) return swappedIn(swapped, rel)
+    await add(rel, directory)
+    if (!directory) return
+    // A folder moved in from elsewhere arrives as one change.
+    for (const name of readdirSync(path)) {
+      // One that fails does not keep the rest from being sent. No other
+      // change names them.
+      await examine(join(rel, name)).catch((e) =>
+        logger.error('folder', 'examine_failed', {
+          id: byRel.get(key(join(rel, name)))?.id,
+          error: e,
+        }),
+      )
+    }
   }
 
-  /** The changed paths whose dropped folder is to be tried again, and the step that will. */
-  const changedPaths = new Set<string>()
-  let sweep: Promise<void> | undefined
-
-  /**
-   * Has the dropped folder at `rel` or above it tried again, in a step of
-   * its own that serves every path waiting by then. Each file that moves out
-   * of a dropped folder is a changed path in it, and a try for each would
-   * look through the folder once per file.
-   */
-  function retireSoon(rel: string): void {
-    changedPaths.add(rel)
-    sweep ??= inTurn(async () => {
-      sweep = undefined
-      const rels = [...changedPaths]
-      changedPaths.clear()
-      await retire(rels)
-    })
+  /** Examines `rel` in a step of its own. */
+  function examineSoon(rel: string): void {
+    inTurn(() => examine(rel)).catch((e) =>
+      logger.error('folder', 'examine_failed', { id: byRel.get(key(rel))?.id, error: e }),
+    )
   }
 
   /** Every readable path in the folder, a folder before what is in it. */
@@ -739,7 +1049,46 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
         continue
       }
       yield { rel, directory }
-      if (directory) yield* walk(rel, realRoot)
+      // The caller may have removed the folder it was just handed.
+      if (directory && existsSync(abs(rel))) yield* walk(rel, realRoot)
+    }
+  }
+
+  /** The changed paths whose dropped folder is to be tried again, and the step that will. */
+  const changedPaths = new Set<string>()
+  let sweep: Promise<void> | undefined
+
+  /**
+   * Has the dropped folder at `rel` or above it tried again, in a step of
+   * its own that serves every path waiting by then. Each file that moves out
+   * of a dropped folder is a changed path in it, and a try for each would
+   * look through the folder once per file.
+   */
+  function retireSoon(rel: string): void {
+    changedPaths.add(rel)
+    sweep ??= inTurn(async () => {
+      sweep = undefined
+      const rels = [...changedPaths]
+      changedPaths.clear()
+      await retire(rels)
+    })
+  }
+
+  /**
+   * Examines every path in the folder. This is how a file created, saved,
+   * pinned or freed while nothing was watching is found: before the provider
+   * started, while the daemon was away, and when Windows had more changes
+   * than it could report. It also fetches a pinned file whose fetch failed,
+   * which no callback follows.
+   */
+  async function scan(): Promise<void> {
+    for (const { rel } of walk()) {
+      await pace()
+      // One path that fails does not fail the rebuild this ends, which would
+      // then run again and again without ever reading the change feed.
+      await examine(rel).catch((e) =>
+        logger.error('folder', 'examine_failed', { id: byRel.get(key(rel))?.id, error: e }),
+      )
     }
   }
 
@@ -778,11 +1127,38 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     for (const entry of found.values()) index(entry)
   }
 
-  /** Rebuilds the entries from the folder's placeholders and the daemon's list. */
+  /** Rebuilds the entries from the folder's placeholders and the daemon's list, then scans. */
   async function refresh(): Promise<string> {
     const linked = detached
     early.clear()
+    // Renames and deletes still in their hold are the user's, as when Windows
+    // dropped callbacks, and go out before the list that would undo them. A
+    // delete whose file is still in the folder is a rename whose callback was
+    // lost, and the list puts it back. With no library known, as after a
+    // reconnect, they are taken as below.
+    if (library !== null && queue.length > 0) {
+      const there = new Set<string>()
+      for (const { rel } of walk()) {
+        await pace()
+        const held = cloud.placeholder(abs(rel))
+        if (held) there.add(parseIdentity(held.identity).id)
+      }
+      queue = queue.filter((change) => !change.gone || !there.has(change.entry.id))
+      await drain(true)
+    }
+    const deleted = queue.filter((change) => change.gone)
+    // The library's names win in a rebuild, as for a rename that failed.
+    queue = []
     await load()
+    // A delete the daemon was not told of yet is sent now, or the list would
+    // bring the file back. Not where its placeholder is still in the folder,
+    // which is a rename whose callback was lost.
+    for (const { entry } of deleted) {
+      if (byId.has(entry.id)) continue
+      await daemon('trash', entry.id).catch((e) =>
+        logger.error('folder', 'trash_failed', { id: entry.id, error: e }),
+      )
+    }
     const items: ProviderItem[] = []
     let cursor: string | undefined
     let anchor: string | undefined
@@ -806,17 +1182,7 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     library = anchorLibrary(anchor)
     await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
     await applyKeeping(items)
-    // A file marked Always keep on this device whose fetch failed, as while
-    // the daemon was down, is fetched now. No callback follows a failed
-    // fetch, so without this it waits for its next close or change.
-    for (const entry of [...byId.values()]) {
-      await pace()
-      // One file that cannot be settled yet does not fail the rebuild, which
-      // would then run again and again without ever reading the change feed.
-      await settle(entry).catch((e) =>
-        logger.error('folder', 'settle_failed', { id: entry.id, error: e }),
-      )
-    }
+    await scan()
     return anchor
   }
 
@@ -836,22 +1202,40 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
    * Removes what it can of `entry` and what is inside it: each file the
    * library dropped that Windows lets go of, then each dropped folder with
    * nothing left in it. What stays keeps its entry. That is whatever `prune`
-   * leaves, and a folder with something left in it or with an item the
-   * library still has, which is yet to move out.
+   * answers `busy` for, and a folder with something left in it or with an
+   * item the library still has, which is yet to move out. A file holding
+   * bytes never sent stays as a new file.
    */
   async function remove(entry: Entry): Promise<void> {
     const dropped = withInside(entry).filter((inside) => inside.dropped)
     // Longest path first, so a folder comes after everything in it.
+    const saved: string[] = []
     for (const inside of dropped.sort((a, b) => b.rel.length - a.rel.length)) {
       await pace()
       const path = abs(inside.rel)
       // A folder goes only once no entry is left in it.
-      const empty = !inside.directory || !under.has(key(inside.rel))
-      if (!empty || (existsSync(path) && prune(cloud, root, path, library) !== 'removed')) continue
+      if (inside.directory && under.has(key(inside.rel))) continue
+      const left = cloud.attributes(path) === null ? 'removed' : prune(cloud, root, path, library)
+      if (left === 'busy' || (left === 'unsent' && inside.directory)) continue
+      if (left === 'unsent') {
+        saved.push(inside.rel)
+        kept.add(inside.id)
+      }
       byId.delete(inside.id)
       unplace(inside)
     }
+    // After the pass, since sending one makes its folder a library folder again.
+    for (const rel of saved) await examine(rel)
   }
+
+  /**
+   * The ids of files `remove` kept for bytes saved here and never sent, each
+   * sent as a new file. The library dropped the item, as it does for a
+   * delete on another device, and taking it out of the trash would undo that
+   * delete on every device, and for a file a folder delete took, bring back
+   * the whole folder.
+   */
+  const kept = new Set<string>()
 
   /** The folder furthest up that the library dropped with the entry at `rel`, or that entry. */
   function top(rel: string): Entry | undefined {
@@ -943,6 +1327,10 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       if (event.type === Callback.closed) await retire([entry.rel])
       return
     }
+    // Windows names the placeholder by its real path, which is not under
+    // `root` as given when that is reached through a junction, and every
+    // rename would then read as a move out of the folder.
+    const rel = relative(realpathSync.native(root), event.path)
     switch (event.type) {
       case Callback.opened:
         opened.add(entry.id)
@@ -951,7 +1339,196 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
         return settle(entry)
       case Callback.dehydrated:
         changed()
+        return
+      case Callback.deleted:
+        // Not the entry's own file: a program's backup copy of it. Or its
+        // path was too long for the callback to carry, and the watch finds it gone.
+        if (key(rel) !== key(entry.rel)) return
+        // A program that saves by writing a new file over the old one
+        // deletes the placeholder, and the new file is the save.
+        return examine(entry.rel)
+      case Callback.renamed: {
+        // A path too long for the callback to carry. The rebuild finds the
+        // placeholder by its identity and gives it the library's name back.
+        if (!event.path) {
+          await rebuild()
+          // As after the rebuild for callbacks that were lost.
+          return changed()
+        }
+        // A path outside the folder is a move out of it.
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return trash(entry)
+        // The provider's own move of the file for the library, which Windows
+        // reports too. One that changes only the case is another path.
+        if (rel === entry.rel) return
+        // A program that saves by swapping a new file in renames the
+        // placeholder to its backup name, and the new file is the save. A
+        // placeholder at the old path is some other item, moved there since.
+        const old = abs(entry.rel)
+        // Nor is a file with no bytes one a program swapped a save in for,
+        // as `swapFor` says, nor is a folder a save.
+        if (
+          !entry.directory &&
+          key(rel) !== key(entry.rel) &&
+          cloud.attributes(old) &&
+          !cloud.placeholder(old) &&
+          !statSync(old).isDirectory() &&
+          cloud.attributes(abs(rel))?.hydrated !== false
+        ) {
+          return settle(entry)
+        }
+        // A folder's rename goes at once, after what is queued, which names
+        // the folders as the daemon still has them.
+        if (entry.directory) await drain(true)
+        const from = entry.rel
+        // Before the daemon is told, so that a change at either path finds the
+        // entry where the file is, and a call that fails leaves it there.
+        reindex(entry, rel)
+        if (!entry.directory) return enqueue(entry, from, rel)
+        await rename(entry, rel)
+        // A file made in the folder that was being sent as the folder was
+        // renamed was looked for at its old path, and no other change names it.
+        for (const name of existsSync(abs(rel)) ? readdirSync(abs(rel)) : []) {
+          if (!byRel.has(key(join(rel, name)))) examineSoon(join(rel, name))
+        }
+      }
     }
+  }
+
+  /** Tells the daemon of a rename made here, to `to`, and takes the item it answers with. */
+  async function rename(entry: Entry, to: string): Promise<void> {
+    const item = await daemon<ProviderItem>('rename', entry.id, await parentId(to), basename(to))
+    // The daemon merges a file renamed onto another's name into that file.
+    if (item.id !== entry.id) {
+      // That file's own entry, where it had one here, is at no path now.
+      const merged = byId.get(item.id)
+      if (merged) unplace(merged)
+      byId.delete(entry.id)
+      entry.id = item.id
+      byId.set(item.id, entry)
+      const held = cloud.placeholder(abs(entry.rel))
+      // Still the library the identity named that had these bytes, if any did.
+      const { library: had } = parseIdentity(held?.identity ?? '')
+      cloud.update(abs(entry.rel), placeholder(item, held?.inSync ?? false, entry.sent, had))
+      // The identity now names the merged item's version, and a read is
+      // served only where the two agree.
+      entry.version = item.contentVersion
+    }
+    logger.info('folder', 'renamed', { id: entry.id })
+  }
+
+  /**
+   * The renames and deletes of files the daemon has not been told of yet, in
+   * the order they were made. The daemon knows a file by its name, and takes
+   * a file sent to a name another still has for a new version of that one. So
+   * it is told of these in order, and of nothing else that names a path
+   * before them: a new file, and a folder's rename or delete, first wait for
+   * these to go. Each waits `renameHoldMs` for a file to be swapped in.
+   */
+  let queue: Change[] = []
+  const queued = (entry: Entry) => queue.some((change) => change.entry === entry)
+
+  /** Queues a file's rename from `rel` to `to`, or with no `to` its delete. */
+  function enqueue(entry: Entry, rel: string, to?: string): void {
+    queue.push({ entry, rel, to, gone: to === undefined, due: Date.now() + renameHoldMs })
+    sendLater()
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  /** Has the queue sent once its first change is due. */
+  function sendLater(): void {
+    if (timer || queue.length === 0) return
+    timer = setTimeout(
+      () => {
+        timer = undefined
+        inTurn(() => drain(false)).catch((e) => logger.error('folder', 'send_failed', { error: e }))
+      },
+      Math.max(0, queue[0].due - Date.now()),
+    )
+  }
+
+  /**
+   * The queued change whose file a program saved by putting the plain file
+   * now at `rel` in its place. A program that saves that way has read the old
+   * file. A renamed file with no bytes on this PC was renamed by the user,
+   * and the file at its old name is a new one. Taken for a save, it would
+   * leave the renamed file with a version no read of it is served.
+   */
+  function swapFor(rel: string): Change | undefined {
+    const path = abs(rel)
+    if (byRel.has(key(rel)) || !existsSync(path) || cloud.placeholder(path)) return
+    if (scratch(basename(rel)) || statSync(path).isDirectory()) return
+    return queue.find(
+      (change) =>
+        key(change.rel) === key(rel) &&
+        (change.gone || cloud.attributes(abs(change.entry.rel))?.hydrated !== false),
+    )
+  }
+
+  let draining = false
+  /**
+   * Tells the daemon of the queued changes that are due, in order. With
+   * `wait`, of all of them, each once it is due.
+   */
+  async function drain(wait: boolean): Promise<void> {
+    // Sending a change can lead back here, for a folder it has to make first.
+    // As for `save`, nothing is sent to no library.
+    if (draining || library === null) return
+    draining = true
+    try {
+      for (let change = queue[0]; change; change = queue[0]) {
+        const left = change.due - Date.now()
+        if (left > 0 && !wait) break
+        if (left > 0) await Bun.sleep(left)
+        const failed = change.gone ? 'trash_failed' : 'rename_failed'
+        const { id } = change.entry
+        await send(change).catch((e) => {
+          logger.error('folder', failed, { id, error: e })
+          // The library's names and places win, which the next change page
+          // rebuilds to at once rather than whenever the item next changes.
+          stale = true
+        })
+        // One that failed before it was taken off is not tried again, or the
+        // loop would try it without end and nothing else would get a turn.
+        if (queue[0] === change) queue.shift()
+      }
+    } finally {
+      draining = false
+      sendLater()
+    }
+  }
+
+  /** Tells the daemon of the first queued change, or sends the file swapped in for its file. */
+  async function send(change: Change): Promise<void> {
+    const { entry } = change
+    // The watch examines a path only once it has been quiet for a moment, so
+    // a file put in the old one's place just before now may not have been
+    // looked at yet.
+    if (swapFor(change.rel) === change) return swappedIn(change, change.rel)
+    queue.shift()
+    // A file sent since was given the item, as `index` says.
+    const current = byId.get(entry.id)
+    if (current && current !== entry) return
+    if (change.to && !change.gone) return rename(entry, change.to)
+    await daemon('trash', entry.id)
+    logger.info('folder', 'trashed', { id: entry.id })
+  }
+
+  /** Sends a file that appeared where a queued change's file was as a save of that file. */
+  async function swappedIn(change: Change, rel: string): Promise<void> {
+    const { entry } = change
+    // With what was done to the file after that change, which the save undoes.
+    const at = queue.indexOf(change)
+    queue = queue.filter((other, i) => other.entry !== entry || i < at)
+    // A deleted backup took the entry out of the index.
+    if (change.gone) index(entry)
+    // The backup, where it is still there, keeps the same identity, which
+    // makes it a copy of this file that nothing reads. A program that means
+    // to delete it has by the time the hold passes again, and one still
+    // there is then sent as a file of its own.
+    const backup = entry.rel
+    reindex(entry, rel)
+    if (!change.gone) setTimeout(() => examineSoon(backup), renameHoldMs)
+    await save(entry)
   }
 
   /**
@@ -989,9 +1566,13 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       const entry = byId.get(id)
       if (verb === 'dehydrate') {
         results[id] = hydrated(entry) ? cloud.dehydrate(abs(entry.rel)) : 'done'
+      } else if (hydrated(entry)) {
+        results[id] = 'asked'
+        void inTurn(() => save(entry)).catch((e) =>
+          logger.error('folder', 'resend_failed', { id, error: e }),
+        )
       } else {
-        // Handing a file's bytes back is a save, which is not sent yet.
-        results[id] = hydrated(entry) ? 'failed' : 'not-hydrated'
+        results[id] = 'not-hydrated'
       }
     }
     return results
@@ -1009,11 +1590,17 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     return run
   }
 
-  // The daemon can ask over the mount link, and Windows for a file's bytes,
-  // before the first rebuild has its list. With no entries, a list would
-  // answer that the folder holds nothing, a dehydrate that every file is
-  // gone, and a read that its file has another version. Both wait for this.
+  // The daemon can ask over the mount link, Windows for a file's bytes, and
+  // the folder's watch can see a change, before the first rebuild has the
+  // daemon's list. With no entries, a list would answer that the folder holds
+  // nothing, a dehydrate that every file is gone, a read that its file has
+  // another version, and a changed path would read as a placeholder of an
+  // item the library no longer shows. A question and a read wait for this,
+  // and a changed path takes its turn after it.
   const first = inTurn(load).catch((e) => logger.error('folder', 'load_failed', { error: e }))
+
+  /** The scan that has been asked for and has not started. */
+  let scanSoon: Promise<void> | undefined
 
   /** A rebuild failed part way, with the entries reset, so the next page of changes rebuilds first. */
   let stale = false
@@ -1031,17 +1618,34 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       library = null
       detached++
     },
+    /**
+     * Examines every path, once for all the calls made before it starts.
+     * Windows can drop its changes many times while a large library is being
+     * laid out, and a walk for each would look at every path each time.
+     */
+    scan: () =>
+      (scanSoon ??= inTurn(() => {
+        scanSoon = undefined
+        return scan()
+      })),
     /** Acts on a path that changed. Settles once a dropped folder it is in has been tried again. */
     examine: (rel: string) => inTurn(() => examine(rel)).then(() => sweep),
-    /** Applies one page of the daemon's change feed. */
-    changes: (page: ProviderChanges) =>
+    /**
+     * Applies one page of the daemon's change feed, and answers with it. A
+     * page given as a function is read in turn. One read before a save or a
+     * rename made here was answered names the version or the path that change
+     * replaced, and applied after it would take the file back to it.
+     */
+    changes: (read: ProviderChanges | (() => Promise<ProviderChanges>)) =>
       inTurn(async () => {
         if (stale) {
           await rebuild()
           changed()
         }
+        const page = typeof read === 'function' ? await read() : read
+        if (page.expired) return page
         // From a daemon whose link closed. The next rebuild lists it again.
-        if (library === null) return
+        if (library === null) return page
         const known = new Set(early.keys())
         for (const item of page.items) early.set(item.id, item)
         for (const id of page.deletedIds) early.delete(id)
@@ -1049,12 +1653,14 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
         early.clear()
         await removeAll(page.deletedIds.flatMap((id) => byId.get(id) ?? []))
         await applyKeeping(items, known)
+        return page
       }),
     /**
      * Acts on one callback from Windows. `dropped` stands for callbacks
-     * Windows made and the queue lost, so everything is rebuilt. A read is
-     * served out of turn: Windows gives it a minute, a rebuild can hold the
-     * turn for longer, and serving one changes no entry.
+     * Windows made and the queue lost, any of which may be a rename or a
+     * delete, so everything is rebuilt before a path is examined again. A
+     * read is served out of turn: Windows gives it a minute, a rebuild can
+     * hold the turn for longer, and serving one changes no entry.
      */
     handle(event: CloudEvent | 'dropped'): Promise<void> {
       if (event === 'dropped') {

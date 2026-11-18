@@ -25,6 +25,8 @@ type Storage = ReturnType<typeof createEmptyIndexerStorage>
 /** Long enough for ten sync passes, so a folder that was coming back would have. */
 const QUIET_MS = 2_000
 
+const DAY = 24 * 60 * 60 * 1000
+
 async function addFile(app: TestApp, id: string, name: string, folder?: string): Promise<void> {
   await app.addFiles([
     (tempDir) => {
@@ -310,17 +312,27 @@ describe('Deleting and restoring folders', () => {
     expect(await folders(appA)).toEqual(['Trips'])
   }, 60_000)
 
-  it('a file deleted in the Finder folder leaves its folder on the Mac, so a file copied in after it lands there', async () => {
+  /**
+   * A third device driven through `app.provider`, as the Finder extension and
+   * the Windows folder drive it. `stage` puts bytes in its handoff folder, as
+   * the provider does before a create or a write.
+   */
+  async function providerDevice(): Promise<{ device: TestApp; stage: (text: string) => string }> {
     const handoff = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'folder-trash-handoff-'))
-    const mac = createTestApp(storage, { handoffDir: handoff })
-    later.push(mac)
-    await mac.start()
+    const device = createTestApp(storage, { handoffDir: handoff })
+    later.push(device)
+    await device.start()
     let staged = 0
     const stage = (text: string) => {
       const file = path.join(handoff, `staged-${++staged}`)
       nodeFs.writeFileSync(file, text)
       return file
     }
+    return { device, stage }
+  }
+
+  it('a file deleted in the Finder folder leaves its folder on the Mac, so a file copied in after it lands there', async () => {
+    const { device: mac, stage } = await providerDevice()
     const docs = directoryProviderId((await mac.app.directories.create('Docs')).id)
     const a = await mac.app.provider.create(docs, 'a.txt', 'file', stage('a'))
     await mac.waitForNoActiveUploads()
@@ -339,6 +351,121 @@ describe('Deleting and restoring folders', () => {
     await mac.waitForNoActiveUploads()
     await waitFor('B has Docs again with b.txt', async () => (await folders(appB)).includes('Docs'))
   }, 60_000)
+
+  /** Runs `app`'s older-version pass as if a day had passed since now. */
+  async function olderVersionPassADayLater(app: TestApp): Promise<number> {
+    const realNow = Date.now.bind(Date)
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + DAY + 1000)
+    try {
+      return await app.app.shares.syncLinksAndTrashOlderVersions()
+    } finally {
+      clock.mockRestore()
+    }
+  }
+
+  it.each<{
+    name: string
+    /** Runs once a.txt has two uploaded versions on the PC and B has it. */
+    arrange: (pc: TestApp, id: string) => Promise<void>
+    /** The content version the restore names. */
+    asks: 'older' | 'current' | 'none'
+    /** What the restore answers, with the content version it names. */
+    answers: 'current' | null
+    /** Whether each version is in the trash afterwards. */
+    after: { older: boolean; current: boolean }
+  }>([
+    {
+      name: 'brings a file it deleted back with its versions',
+      arrange: async (pc, id) => {
+        await pc.app.provider.trash(id)
+        await waitFor('B has a.txt in the trash', () => trashed(appB, id))
+      },
+      asks: 'current',
+      answers: 'current',
+      after: { older: false, current: false },
+    },
+    {
+      name: 'changes nothing for a live file whose older version is in the trash, and answers the live file',
+      arrange: async (pc) => {
+        expect(await olderVersionPassADayLater(pc)).toBe(1)
+      },
+      asks: 'older',
+      answers: 'current',
+      after: { older: true, current: false },
+    },
+    {
+      name: 'answers null for a version no file in the trash has, and leaves the trash as it was',
+      arrange: async (pc, id) => {
+        await pc.app.provider.trash(id)
+      },
+      asks: 'none',
+      answers: null,
+      after: { older: true, current: true },
+    },
+  ])(
+    'a provider restore $name',
+    async ({ arrange, asks, answers, after }) => {
+      const { device: pc, stage } = await providerDevice()
+      const docsRow = await pc.app.directories.create('Docs')
+      const docs = directoryProviderId(docsRow.id)
+      const created = await pc.app.provider.create(docs, 'a.txt', 'file', stage('one'))
+      // A second save in the same millisecond would order the versions by id.
+      await sleep(5)
+      await pc.app.provider.write(created.id, stage('two'))
+      const [current, older] = await pc.app.files.getVersionHistory('a.txt', docsRow.id)
+      await pc.waitForCondition(async () => {
+        const objects = await Promise.all(
+          [current, older].map((v) => pc.readLocalObjectsForFile(v.id)),
+        )
+        return objects.every((o) => o.length > 0)
+      }, 30_000)
+      await waitFor('B has a.txt in Docs', async () => {
+        return (await appB.readDirectoryPathForFile(created.id)) === 'Docs'
+      })
+      await arrange(pc, created.id)
+      const versions = { older: older.hash, current: current.hash, none: 'sha256:none' }
+
+      const restored = await pc.app.provider.restore(created.id, versions[asks])
+
+      if (answers === null) expect(restored).toBeNull()
+      else {
+        expect(restored).toMatchObject({
+          id: created.id,
+          name: 'a.txt',
+          parentId: docs,
+          contentVersion: versions[answers],
+        })
+      }
+      expect({
+        older: await trashed(pc, older.id),
+        current: await trashed(pc, current.id),
+      }).toEqual(after)
+      if (!after.current) {
+        await waitFor('B has a.txt in Docs', async () => {
+          return (
+            (await live(appB, current.id)) &&
+            (await appB.readDirectoryPathForFile(current.id)) === 'Docs'
+          )
+        })
+      }
+    },
+    60_000,
+  )
+
+  it('a provider sending folders put back from the Recycle Bin after a restore of a file in them brought them back is answered with those folders', async () => {
+    const { device: pc, stage } = await providerDevice()
+    const docs = await pc.app.provider.create(null, 'Docs', 'dir')
+    const sub = await pc.app.provider.create(docs.id, 'Sub', 'dir')
+    const file = await pc.app.provider.create(sub.id, 'a.txt', 'file', stage('one'))
+    await pc.app.provider.trash(docs.id)
+    expect(await pc.app.provider.restore(file.id, file.contentVersion)).not.toBeNull()
+
+    const docsAgain = await pc.app.provider.create(null, 'Docs', 'dir')
+    const subAgain = await pc.app.provider.create(docsAgain.id, 'Sub', 'dir')
+
+    const restored = await pc.app.directories.getByPath('Docs/Sub')
+    expect(subAgain.id).toBe(directoryProviderId(restored!.id))
+  })
 
   it('a folder delete that fails partway leaves the folder and its files as they were', async () => {
     await addFile(appA, 'a', 'a.txt', 'Trips')

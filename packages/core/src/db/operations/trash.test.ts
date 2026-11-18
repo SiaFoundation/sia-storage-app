@@ -5,6 +5,7 @@ import { db, setupTestDb, teardownTestDb } from './test-setup'
 import { deleteDirectoryAndTrashFiles, getOrCreateDirectoryAtPath } from './directories'
 import {
   autoPurgeOldTrashedFiles,
+  queryTrashedVersion,
   queryTrashEntries,
   restoreTrashEntries,
   tombstoneFilesAndThumbnails,
@@ -684,5 +685,52 @@ describe('trashOlderVersions', () => {
     // The versions the restore replaced go a day after it, and the restored one stays.
     expect(await trashOlderVersions(db(), INDEXER, restoredAt + DAY)).toEqual(['v3', 'v2'])
     expect(await currentId()).toBe('v1')
+  })
+})
+
+describe('queryTrashedVersion', () => {
+  /**
+   * notes.txt saved as v1 and over it as v2, with v1 in the trash on its own
+   * as the older-version pass puts it. Answers the file's stack id.
+   */
+  async function notesWithV1Trashed(): Promise<string> {
+    await insertFile(db(), makeFileRecord('v1', { name: 'notes.txt', updatedAt: 1000 }))
+    await insertFile(db(), makeFileRecord('v2', { name: 'notes.txt', updatedAt: 2000 }))
+    await trashFilesAndThumbnails(db(), ['v1'], { aboveOwn: true })
+    // Another file with v1's bytes, trashed after it.
+    await insertFile(db(), makeFileRecord('other', { hash: 'sha256:hash-v1', updatedAt: 3000 }))
+    await trashFilesAndThumbnails(db(), ['other'], { trashedAt: Date.now() + 1000 })
+    const row = await db().getFirstAsync<{ stackId: string }>(
+      "SELECT stackId FROM files WHERE id = 'v2'",
+    )
+    return row!.stackId
+  }
+
+  it.each([
+    {
+      name: "finds the file's trashed version with the hash, not another file's",
+      hash: 'sha256:hash-v1',
+      found: 'v1',
+    },
+    { name: 'answers null for the hash of a live version', hash: 'sha256:hash-v2', found: null },
+    { name: 'answers null for a hash no version has', hash: 'sha256:hash-v9', found: null },
+  ])('$name', async ({ hash, found }) => {
+    const stack = await notesWithV1Trashed()
+
+    expect(await queryTrashedVersion(db(), stack, hash)).toBe(found)
+  })
+
+  it('reads only the rows with the hash, through its index', async () => {
+    const stack = await notesWithV1Trashed()
+    const all = jest.spyOn(db(), 'getFirstAsync')
+    await queryTrashedVersion(db(), stack, 'sha256:hash-v1')
+    const [sql, ...params] = all.mock.calls[0] as [string, ...string[]]
+    all.mockRestore()
+
+    const plan = await db().getAllAsync<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params)
+
+    expect(plan.map((row) => row.detail).join(' | ')).toContain(
+      'SEARCH files USING INDEX idx_files_hash (hash=?)',
+    )
   })
 })

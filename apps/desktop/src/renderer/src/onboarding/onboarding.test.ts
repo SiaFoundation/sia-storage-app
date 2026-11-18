@@ -88,16 +88,16 @@ describe('the tour', () => {
     ])
   })
 
-  it.each([{ platform: 'darwin', where: 'Finder sidebar' }])(
-    "names this build's folder and where $platform lists it",
-    ({ platform, where }) => {
-      const folder = slides('Sia Storage Dev', platformTerms(platform)).find(
-        (slide) => slide.id === 'finder',
-      )
+  it.each([
+    { platform: 'darwin', where: 'Finder sidebar' },
+    { platform: 'win32', where: 'File Explorer navigation pane' },
+  ])("names this build's folder and where $platform lists it", ({ platform, where }) => {
+    const folder = slides('Sia Storage Dev', platformTerms(platform)).find(
+      (slide) => slide.id === 'finder',
+    )
 
-      expect(folder?.body).toContain(`Look for Sia Storage Dev in the ${where}`)
-    },
-  )
+    expect(folder?.body).toContain(`Look for Sia Storage Dev in the ${where}`)
+  })
 
   it('stops at its first and last slides', () => {
     expect(moved(0, -1, tour.length)).toBe(0)

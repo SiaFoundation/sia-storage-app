@@ -751,6 +751,29 @@ export async function queryTrashEntryCount(db: DatabaseAdapter): Promise<number>
   return row?.n ?? 0
 }
 
+/**
+ * The id of the trashed version of stack `stackId` whose content hash is
+ * `hash`, the most recently trashed where several are, or null where none
+ * is. Any file of a trash entry names the entry to `restoreTrashEntries`.
+ */
+export async function queryTrashedVersion(
+  db: DatabaseAdapter,
+  stackId: string,
+  hash: string,
+): Promise<string | null> {
+  // INDEXED BY: idx_files_stackId leaves out trashed rows, and without table
+  // statistics, which a device may not have, the planner walks every file
+  // through idx_files_kind. The hash index reads only the rows with the hash.
+  const row = await db.getFirstAsync<{ id: string }>(
+    `SELECT id FROM files INDEXED BY idx_files_hash
+     WHERE hash = ? AND stackId = ? AND ${TRASHED_FILES}
+     ORDER BY trashedAt DESC, updatedAt DESC, id DESC LIMIT 1`,
+    hash,
+    stackId,
+  )
+  return row?.id ?? null
+}
+
 /** Every file in the entries `entryIds` name, with its type. */
 export async function queryTrashEntryFiles(
   db: DatabaseAdapter,
