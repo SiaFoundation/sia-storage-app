@@ -382,6 +382,13 @@ export interface AppService {
      */
     restoreTrashEntries(entryIds: string[]): Promise<RestoredFile[]>
     /**
+     * Takes the trashed version of the file with stack id `stackId` and
+     * content hash `hash` out of the trash, with the file's other versions
+     * trashed with it, unless the file has a live version. Files trashed with
+     * it in a folder delete stay in the trash. Answers whether it did.
+     */
+    restoreTrashedVersion(stackId: string, hash: string): Promise<boolean>
+    /**
      * Deletes these entries for good, every version they hold, and returns
      * the ids of those deleted. One restored or deleted elsewhere since the
      * caller read it is skipped.
@@ -1233,6 +1240,17 @@ export interface AppService {
     rename(id: string, newParentId: string | null, newName: string): Promise<ProviderItem>
     /** Reversible delete. A folder cascades to the files inside it. */
     trash(id: string): Promise<void>
+    /**
+     * Takes a file `trash` put in the trash back out, as when the user puts
+     * it back in the system's folder from the Recycle Bin. `version` is the
+     * content version the caller holds, and only the trashed version with it
+     * comes back, with the file's other versions trashed with it. The rest of
+     * a deleted folder stays in the trash. A file with a live version
+     * is answered as it is and nothing comes back, since the trash can hold
+     * older versions of it. Answers the item, or null where no trashed
+     * version of the file has that content version.
+     */
+    restore(id: string, version: string): Promise<ProviderItem | null>
     /**
      * The current version's file id for each file item, in order. Folders and
      * ids with no visible file are left out.

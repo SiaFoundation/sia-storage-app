@@ -6,6 +6,7 @@ import { processInBatches, transaction } from '../sql'
 import { deleteEmptyDirectories, getOrCreateDirectoryAtPath } from './directories'
 import { queryDirectoryIdsForFiles, recalculateCurrentForGroups } from './files'
 import { flagObjectsForFiles } from './localObjects'
+import { queryProviderItem } from './providerChanges'
 import { takeTrashedFilesOffLinks } from './shareLinks'
 
 /** Ids per statement when deleting in bulk, as the hourly purge does. */
@@ -749,6 +750,71 @@ export async function queryTrashEntries(
 export async function queryTrashEntryCount(db: DatabaseAdapter): Promise<number> {
   const row = await db.getFirstAsync<{ n: number }>(`SELECT COUNT(*) AS n FROM (${TRASH_ENTRIES})`)
   return row?.n ?? 0
+}
+
+/**
+ * The id of the trashed version of stack `stackId` whose content hash is
+ * `hash`, the most recently trashed where several are, or null where none
+ * is. Any file of a trash entry names the entry to `restoreTrashEntries`.
+ */
+export async function queryTrashedVersion(
+  db: DatabaseAdapter,
+  stackId: string,
+  hash: string,
+): Promise<string | null> {
+  // INDEXED BY: idx_files_stackId leaves out trashed rows, and without table
+  // statistics, which a device may not have, the planner walks every file
+  // through idx_files_kind. The hash index reads only the rows with the hash.
+  const row = await db.getFirstAsync<{ id: string }>(
+    `SELECT id FROM files INDEXED BY idx_files_hash
+     WHERE hash = ? AND stackId = ? AND ${TRASHED_FILES}
+     ORDER BY trashedAt DESC, updatedAt DESC, id DESC LIMIT 1`,
+    hash,
+    stackId,
+  )
+  return row?.id ?? null
+}
+
+/**
+ * Takes the trashed version of stack `stackId` whose content hash is `hash`
+ * out of the trash, with the stack's other versions in its trash entry,
+ * unless the stack has a live version. Answers whether it did. The rest of
+ * the entry stays in the trash, which for a file a folder delete took is the
+ * rest of that folder, since only this file came back.
+ *
+ * A stack with a live version can hold older versions in the trash, which
+ * `trashOlderVersions` puts there as entries of their own, and a restored
+ * version comes back current over a live one. So the live check runs in the
+ * transaction that restores. Read before it, a version restored or saved in
+ * between would be missed, and the older version would replace it.
+ */
+export async function restoreTrashedVersion(
+  db: DatabaseAdapter,
+  stackId: string,
+  hash: string,
+): Promise<boolean> {
+  return transaction(db, async (tx) => {
+    if (await queryProviderItem(tx, stackId)) return false
+    const entry = await queryTrashedVersion(tx, stackId, hash)
+    if (!entry) return false
+    // A trashed file's versions share its name, the folder it left and its
+    // trashedAt. Read by trashedAt and name, a folder put back one file at a
+    // time reads each file's versions rather than the whole folder each time.
+    const versions = await tx.getAllAsync<{ id: string }>(
+      `SELECT f.id FROM files e JOIN files f INDEXED BY idx_files_trashed_versions
+         ON f.trashedAt = e.trashedAt AND f.name = e.name
+         AND coalesce(f.trashedFrom, '') = coalesce(e.trashedFrom, '')
+       WHERE e.id = ? AND f.stackId = ?
+         AND f.kind = 'file' AND f.trashedAt IS NOT NULL AND f.deletedAt IS NULL`,
+      entry,
+      stackId,
+    )
+    const restored = await restoreFilesAndThumbnails(
+      tx,
+      versions.map((v) => v.id),
+    )
+    return restored.length > 0
+  })
 }
 
 /** Every file in the entries `entryIds` name, with its type. */

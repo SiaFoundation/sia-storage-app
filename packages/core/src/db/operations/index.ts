@@ -298,6 +298,7 @@ export {
 export {
   autoPurgeOldTrashedFiles,
   queryTrashedFiles,
+  queryTrashedVersion,
   queryTrashEntries,
   queryTrashEntryCount,
   queryTrashEntryFiles,
@@ -305,6 +306,7 @@ export {
   tombstoneFilesAndThumbnails,
   restoreFilesAndThumbnails,
   restoreTrashEntries,
+  restoreTrashedVersion,
   tombstoneTrash,
   tombstoneTrashEntries,
   type TrashEntryRow,

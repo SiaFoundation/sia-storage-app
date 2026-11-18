@@ -1279,6 +1279,11 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       if (kind === 'dir') {
         const path = await folderPath(parentId)
         if (path === undefined) throw new Error('No directory with that id')
+        // The library can have the folder already, as one a restore from the
+        // trash brought back while the shell still held it as new, and the
+        // shell is then answered with that folder rather than refused.
+        const there = await service.directories.getByPath(path ? `${path}/${name}` : name)
+        if (there) return directoryToItem(there, parentId)
         const dir = await service.directories.create(name, path ?? undefined)
         return directoryToItem(dir, parentId)
       }
@@ -1492,6 +1497,15 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       if (file) await service.files.trashFile(file.id, { keepFolder: true })
       // The system removes its copy of a file it deleted.
       await service.mountCopies.delete([id])
+    },
+
+    async restore(id, version) {
+      // Only the version the caller holds. Another one would come back as
+      // the current version, and the caller would drop the bytes it holds to
+      // take it. Nothing comes back for a file with a live version, which is
+      // answered as it is.
+      await getService().files.restoreTrashedVersion(id, version)
+      return item(id)
     },
   }
 }

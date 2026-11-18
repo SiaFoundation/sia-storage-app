@@ -64,7 +64,7 @@ const WIN32: PlatformTerms = {
   preparing:
     'Sia Storage is adding your folders to File Explorer, so that they open without a wait.',
   foldersLater: 'Folders appear as they are added',
-  hasFolder: false,
+  hasFolder: true,
   folderArt: false,
 }
 const OTHER: PlatformTerms = {
