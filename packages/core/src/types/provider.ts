@@ -145,6 +145,11 @@ export type ProviderFetchResult = {
  * a request running past the end of the file is served short.
  */
 export type ProviderRangeResult = {
+  /**
+   * Where the range sits in the file's content. In the file at the path the
+   * bytes sit at this offset too, except on Windows, where they are at the
+   * front and the provider hands the system this offset with them.
+   */
   offset: number
   bytes: number
   /**
