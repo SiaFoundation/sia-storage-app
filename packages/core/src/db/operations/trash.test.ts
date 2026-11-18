@@ -5,8 +5,10 @@ import { db, setupTestDb, teardownTestDb } from './test-setup'
 import { deleteDirectoryAndTrashFiles, getOrCreateDirectoryAtPath } from './directories'
 import {
   autoPurgeOldTrashedFiles,
+  queryTrashedVersion,
   queryTrashEntries,
   restoreTrashEntries,
+  restoreTrashedVersion,
   tombstoneFilesAndThumbnails,
   tombstoneTrashEntries,
   restoreFilesAndThumbnails,
@@ -684,5 +686,99 @@ describe('trashOlderVersions', () => {
     // The versions the restore replaced go a day after it, and the restored one stays.
     expect(await trashOlderVersions(db(), INDEXER, restoredAt + DAY)).toEqual(['v3', 'v2'])
     expect(await currentId()).toBe('v1')
+  })
+})
+
+/**
+ * notes.txt saved as v1 and over it as v2, with v1 in the trash on its own
+ * as the older-version pass puts it. Answers the file's stack id.
+ */
+async function notesWithV1Trashed(): Promise<string> {
+  await insertFile(db(), makeFileRecord('v1', { name: 'notes.txt', updatedAt: 1000 }))
+  await insertFile(db(), makeFileRecord('v2', { name: 'notes.txt', updatedAt: 2000 }))
+  await trashFilesAndThumbnails(db(), ['v1'], { aboveOwn: true })
+  // Another file with v1's bytes, trashed after it.
+  await insertFile(db(), makeFileRecord('other', { hash: 'sha256:hash-v1', updatedAt: 3000 }))
+  await trashFilesAndThumbnails(db(), ['other'], { trashedAt: Date.now() + 1000 })
+  const row = await db().getFirstAsync<{ stackId: string }>(
+    "SELECT stackId FROM files WHERE id = 'v2'",
+  )
+  return row!.stackId
+}
+
+describe('queryTrashedVersion', () => {
+  it.each([
+    {
+      name: "finds the file's trashed version with the hash, not another file's",
+      hash: 'sha256:hash-v1',
+      found: 'v1',
+    },
+    { name: 'answers null for the hash of a live version', hash: 'sha256:hash-v2', found: null },
+    { name: 'answers null for a hash no version has', hash: 'sha256:hash-v9', found: null },
+  ])('$name', async ({ hash, found }) => {
+    const stack = await notesWithV1Trashed()
+
+    expect(await queryTrashedVersion(db(), stack, hash)).toBe(found)
+  })
+
+  it('reads only the rows with the hash, through its index', async () => {
+    const stack = await notesWithV1Trashed()
+    const all = jest.spyOn(db(), 'getFirstAsync')
+    await queryTrashedVersion(db(), stack, 'sha256:hash-v1')
+    const [sql, ...params] = all.mock.calls[0] as [string, ...string[]]
+    all.mockRestore()
+
+    const plan = await db().getAllAsync<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params)
+
+    expect(plan.map((row) => row.detail).join(' | ')).toContain(
+      'SEARCH files USING INDEX idx_files_hash (hash=?)',
+    )
+  })
+})
+
+describe('restoreTrashedVersion', () => {
+  it("takes the version's entry out of the trash when the file has no live version", async () => {
+    const stack = await notesWithV1Trashed()
+    // Apart from v1's entry, which a trash in the same millisecond would join.
+    await trashFilesAndThumbnails(db(), ['v2'], { trashedAt: Date.now() + 2000 })
+
+    expect(await restoreTrashedVersion(db(), stack, 'sha256:hash-v1')).toBe(true)
+
+    expect((await getFile('v1'))?.trashedAt).toBeNull()
+    expect((await getFile('v2'))?.trashedAt).not.toBeNull()
+    expect((await getFile('other'))?.trashedAt).not.toBeNull()
+  })
+
+  it('leaves the trash as it is while the file has a live version', async () => {
+    const stack = await notesWithV1Trashed()
+
+    expect(await restoreTrashedVersion(db(), stack, 'sha256:hash-v1')).toBe(false)
+
+    expect((await getFile('v1'))?.trashedAt).not.toBeNull()
+  })
+
+  it("takes only the file out of a deleted folder's entry, leaving the rest of the folder in the trash", async () => {
+    const trip = await getOrCreateDirectoryAtPath(db(), 'Trip')
+    await insertFile(db(), makeFileRecord('a'))
+    await insertFile(db(), makeFileRecord('b'))
+    await db().runAsync("UPDATE files SET directoryId = ? WHERE id IN ('a', 'b')", trip.id)
+    await deleteDirectoryAndTrashFiles(db(), trip.id)
+    const a = await db().getFirstAsync<{ stackId: string; hash: string }>(
+      "SELECT stackId, hash FROM files WHERE id = 'a'",
+    )
+
+    expect(await restoreTrashedVersion(db(), a!.stackId, a!.hash)).toBe(true)
+
+    expect((await getFile('a'))?.trashedAt).toBeNull()
+    expect((await getFile('b'))?.trashedAt).not.toBeNull()
+  })
+
+  it('answers false for a hash no trashed version of the file has', async () => {
+    const stack = await notesWithV1Trashed()
+    await trashFilesAndThumbnails(db(), ['v2'], { trashedAt: Date.now() + 2000 })
+
+    expect(await restoreTrashedVersion(db(), stack, 'sha256:hash-v9')).toBe(false)
+
+    expect((await getFile('v1'))?.trashedAt).not.toBeNull()
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { identityBytes } from './cloudFiles'
+import { type CloudEvent, identityBytes, takeWaiting } from './cloudFiles'
 
 /*
  * The identity written to a placeholder has to fit the 256 bytes the C shim
@@ -13,5 +13,25 @@ describe('identityBytes', () => {
 
   it('refuses an identity over 256 bytes, counting a two-byte character as two', () => {
     expect(() => identityBytes('é'.repeat(129))).toThrow(/258 bytes/)
+  })
+})
+
+describe('takeWaiting', () => {
+  const event = (type: number) => ({ type }) as CloudEvent
+
+  it('puts a loss after the callbacks still queued, so they are handled before the rebuild it calls for', () => {
+    const queued: (CloudEvent | 'dropped')[] = ['dropped', event(10), event(12)]
+
+    expect(takeWaiting({ poll: () => queued.shift() ?? null })).toEqual([
+      event(10),
+      event(12),
+      'dropped',
+    ])
+  })
+
+  it('takes the callbacks in order when none were lost', () => {
+    const queued = [event(5), event(6)]
+
+    expect(takeWaiting({ poll: () => queued.shift() ?? null })).toEqual([event(5), event(6)])
   })
 })

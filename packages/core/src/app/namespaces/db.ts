@@ -712,6 +712,11 @@ export function buildDbNamespaces(
         if (restored.length > 0) invalidateLibraryAndFolders()
         return restored
       },
+      restoreTrashedVersion: async (stackId, hash) => {
+        const restored = await ops.restoreTrashedVersion(db, stackId, hash)
+        if (restored) invalidateLibraryAndFolders()
+        return restored
+      },
       deleteTrashEntries: async (entryIds) => {
         const files = await ops.tombstoneTrashEntries(db, entryIds)
         await removeTombstoned(files)
