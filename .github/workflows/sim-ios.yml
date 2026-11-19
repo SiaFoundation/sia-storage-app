@@ -51,15 +51,16 @@ jobs:
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
-          xcode-version: '26.2'
+          xcode-version: '27.2'
       # sim boots the newest runtime that runs its model, and this runner's set
       # differs from a laptop's, so the log records which ones it had.
       - name: List simulator runtimes
         run: xcrun simctl list runtimes available
-      # The simulator build depends only on native inputs, which this hash
-      # covers, so most runs reuse it and only rebuild the JavaScript.
+      # The simulator build depends only on native inputs and the active Xcode,
+      # which this hash covers, so most runs reuse it and only rebuild the
+      # JavaScript. sim-mobile-cache.yml uses the same key.
       - id: native
-        run: echo "hash=$(bun -e "import { computeBuildHash } from './apps/mobile/scripts/buildCache.ts'; console.log(computeBuildHash())")" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$(bun -e "import { computeBuildHash } from './apps/mobile/scripts/buildCache.ts'; console.log(computeBuildHash('ios-sim'))")" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -182,7 +183,7 @@ jobs:
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
-          xcode-version: '26.2'
+          xcode-version: '27.2'
       - run: bunx expo prebuild --platform ios --no-install
         working-directory: apps/mobile
       - run: bun run mobile:test:native:ios:sim
