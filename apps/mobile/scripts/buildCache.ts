@@ -39,8 +39,13 @@ export function getTargetPaths(target: BuildTarget) {
   }
 }
 
-/** Compute hash from all files that affect native builds. */
-export function computeBuildHash(): string {
+/**
+ * Compute hash from all files that affect native builds. An iOS target's hash
+ * also covers the active Xcode, since a build made with an older SDK installs
+ * and runs on a newer simulator and hides what the new SDK changed, such as
+ * iOS 27 refusing to launch an app without a UIScene life cycle.
+ */
+export function computeBuildHash(target?: BuildTarget): string {
   // Core config files that affect native builds. variants.js feeds app.config.js
   // (app identity per build variant), so a change there must bust the cache too.
   const coreFiles = ['package.json', 'app.config.js', 'variants.js', 'eas.json']
@@ -85,7 +90,17 @@ export function computeBuildHash(): string {
     })
     .join('')
 
-  return createHash('md5').update(content).digest('hex').slice(0, 12)
+  const xcode = target?.startsWith('ios') ? `\0xcode\0${activeXcode()}` : ''
+  return createHash('md5')
+    .update(content + xcode)
+    .digest('hex')
+    .slice(0, 12)
+}
+
+/** `xcodebuild -version`, naming the Xcode and its build, or '' without one. */
+function activeXcode(): string {
+  const result = Bun.spawnSync(['xcodebuild', '-version'], { stderr: 'ignore' })
+  return result.success ? result.stdout.toString().trim() : ''
 }
 
 /**
@@ -101,7 +116,7 @@ export function needsRebuild(
   }
 
   const paths = getTargetPaths(target)
-  const currentHash = computeBuildHash()
+  const currentHash = computeBuildHash(target)
 
   // Check if cache directory exists
   if (!existsSync(paths.dir)) {
@@ -151,7 +166,7 @@ export function needsRebuild(
 export function saveBuildHash(target: BuildTarget): void {
   const paths = getTargetPaths(target)
   mkdirSync(paths.dir, { recursive: true })
-  writeFileSync(paths.hashFile, computeBuildHash())
+  writeFileSync(paths.hashFile, computeBuildHash(target))
 }
 
 /**

@@ -80,7 +80,9 @@ jobs:
   # no prebuild and no simulator. The simulator tier (Photos-framework behavior)
   # runs in sim-ios.yml, with the phone suites.
   test-native-ios:
-    runs-on: macos-latest
+    # GitHub's hosted image with Xcode 27, listed in actions/runner-images.
+    # Its macos-26 image has no Xcode 27.
+    runs-on: xcode-27
     if: github.event.action != 'closed'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
