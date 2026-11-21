@@ -370,9 +370,14 @@ function publish({ name, tag, title, body, prerelease }: Release): void {
     return
   }
 
-  // The tag comes first for a release with files, since its draft has none
-  // until published and its build workflow is started from it.
-  if (existing === null && withFiles) {
+  // The tag always comes first. A release with files needs it because its
+  // draft has none until published and its build workflow starts from it.
+  // And GitHub refuses to create a release whose new tag points at a commit
+  // with workflow files that differ from main's, unless the token may edit
+  // workflows, which the release bot's may not. A final's candidate is behind
+  // main, so it hits this whenever CI changed after the cut. Creating the tag
+  // ref has no such check.
+  if (existing === null) {
     console.log(`${tag}: tagging ${target.slice(0, 9)}`)
     ghRun([
       'api',
@@ -385,11 +390,8 @@ function publish({ name, tag, title, body, prerelease }: Release): void {
     existing = target
   }
 
-  // An existing tag outlived a run that died before its release was created, so
-  // the release attaches to it rather than moving it.
-  const targetArg = existing === null ? ['--target', target] : ['--verify-tag']
   console.log(
-    `${tag}: creating ${withFiles ? 'a draft' : 'the release'} at ${(existing ?? target).slice(0, 9)}`,
+    `${tag}: creating ${withFiles ? 'a draft' : 'the release'} at ${existing.slice(0, 9)}`,
   )
   withNotes(body, (notes) =>
     retried(`creating ${tag}`, () =>
@@ -397,7 +399,7 @@ function publish({ name, tag, title, body, prerelease }: Release): void {
         'release',
         'create',
         tag,
-        ...targetArg,
+        '--verify-tag',
         '--title',
         title,
         '--notes-file',
