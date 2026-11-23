@@ -37,6 +37,17 @@ export type ShellPaths = {
   handoffDir?: string
 }
 
+export type StartOptions = {
+  /**
+   * Register again when the helper fails, as `start` does when a register does
+   * not stick. Only for a `start` nothing waits on: launch awaits `start`
+   * before it watches the daemon, and each failed register can take the
+   * helper's whole 20s timeout, so retrying there would leave a daemon that
+   * dies early unrevived.
+   */
+  retryFailed?: boolean
+}
+
 export type StopOptions = {
   /** Sign-out: take the mount away and have the system delete its copy. */
   remove?: boolean
@@ -50,7 +61,7 @@ export interface PlatformIntegration {
    */
   shellPaths(config: DesktopConfig): ShellPaths
   /** Brings the OS mount up. Calling it twice is not an error. */
-  start(config: ShellConfig): Promise<void>
+  start(config: ShellConfig, opts?: StartOptions): Promise<void>
   /** Stops serving the mount. Without `remove` the platform may keep the
    * registration and its copy of the files, which is what makes a relaunch
    * cheap. With `remove` the copy is deleted. */

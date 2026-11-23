@@ -14,7 +14,14 @@ import { join } from 'node:path'
 import type { DesktopConfig } from '../config'
 import { log } from '../log'
 import { agentInstalled, finderAgentPath, runAgent } from './agent'
-import type { PlatformIntegration, ShellConfig, ShellPaths, ShellState, StopOptions } from './types'
+import type {
+  PlatformIntegration,
+  ShellConfig,
+  ShellPaths,
+  ShellState,
+  StartOptions,
+  StopOptions,
+} from './types'
 
 /** How long a quit waits on the helper. It is not cancelled, so a slow hide
  * still lands, just after the app is gone. */
@@ -22,11 +29,12 @@ const HIDE_TIMEOUT_MS = 2_000
 
 /**
  * How long `start` waits before each further register when the last one did
- * not stick, 10s in all. A register can report success and still be missing
- * from the next `list`. That has been seen at launch a few seconds after the
- * same identifier was unregistered, and is taken to be fileproviderd dropping
- * a domain it is still tearing down. Without a retry the folder stays missing
- * until the app is next launched.
+ * not stick, or failed in a `start` asked to retry failures, 10s in all. A
+ * register can report success and still be missing from the next `list`.
+ * That has been seen at launch a few seconds after the same identifier was
+ * unregistered, and is taken to be fileproviderd dropping a domain it is
+ * still tearing down. Without a retry the folder stays missing, or
+ * disconnected after a daemon restart, until the app is next launched.
  */
 const REGISTER_RETRY_DELAYS_MS = [1_000, 2_000, 3_000, 4_000]
 
@@ -144,35 +152,55 @@ export function createDarwinIntegration(
     }
   }
 
-  async function register(config: ShellConfig): Promise<void> {
+  /**
+   * `keep` is a start over a domain an earlier start registered, which is a
+   * remount after the daemon restarted.
+   */
+  async function register(config: ShellConfig, opts: StartOptions, keep: boolean): Promise<void> {
+    /** Whether a `list` after a register left the domain out. */
+    let leftOut = false
     for (let attempt = 1; ; attempt++) {
+      let failed = false
       try {
         await runAgent(['register', config.domainId, config.displayName])
       } catch (e) {
-        log.error('mount', 'agent_failed', { error: e as Error })
-        state = 'error'
-        return
+        log.error('mount', 'agent_failed', { error: e as Error, attempt })
+        failed = true
       }
-      // Asked, not assumed: a register that reports success and does not stick
-      // leaves the last directory behind, which would read as a live mount.
-      const stuck = await listed(config.domainId)
-      if (stuck === null) {
-        // The confirmation failed, not the registration, so this is unknown
-        // rather than failed and `findMount` can still settle it later.
-        confirmed = false
+      // A quit waits on this loop, and the `list` below can take the helper's
+      // whole 20s timeout. The quit hides the domain whatever it would find.
+      if (!failed && stopping) {
+        log.info('mount', 'register_abandoned', { domainId: config.domainId, attempt })
         break
       }
-      if (stuck) {
-        registered = true
-        if (attempt > 1) log.info('mount', 'register_stuck', { domainId: config.domainId, attempt })
-        break
+      if (!failed) {
+        // Asked, not assumed: a register that reports success and does not
+        // stick leaves the last directory behind, which would read as a live
+        // mount.
+        const stuck = await listed(config.domainId)
+        if (stuck === null) {
+          // The confirmation failed, not the registration, so this is unknown
+          // rather than failed and `findMount` can still settle it later.
+          confirmed = false
+          break
+        }
+        if (stuck) {
+          registered = true
+          if (attempt > 1) {
+            log.info('mount', 'register_stuck', { domainId: config.domainId, attempt })
+          }
+          break
+        }
+        leftOut = true
       }
+      const reason = failed ? 'agent_failed' : 'did_not_stick'
       const delayMs = retryDelaysMs[attempt - 1]
-      if (delayMs === undefined || stopping) {
-        log.error('mount', 'register_did_not_stick', { domainId: config.domainId, attempt })
+      if (delayMs === undefined || stopping || (failed && !opts.retryFailed)) {
+        if (failed) log.error('mount', 'register_failed', { domainId: config.domainId, attempt })
+        else log.error('mount', 'register_did_not_stick', { domainId: config.domainId, attempt })
         break
       }
-      log.warn('mount', 'register_retry', { domainId: config.domainId, attempt, delayMs })
+      log.warn('mount', 'register_retry', { domainId: config.domainId, attempt, delayMs, reason })
       await pause(delayMs)
       // A quit hides the domain once this returns, and a register after the
       // hide would unhide it with nothing left to serve it.
@@ -180,6 +208,15 @@ export function createDarwinIntegration(
         log.info('mount', 'register_abandoned', { domainId: config.domainId, attempt })
         break
       }
+    }
+    // The helper failing does not unregister the domain, and Finder can still
+    // be serving it, so a remount the helper failed keeps the registration.
+    // The error state would show a working folder as unavailable, with Open
+    // Folder disabled, until the app was relaunched. A `list` that left the
+    // domain out shows the registration is gone, and that one is an error.
+    if (!registered && keep && confirmed && !leftOut) {
+      log.warn('mount', 'register_kept', { domainId: config.domainId })
+      registered = true
     }
     // The system creates the directory on its own schedule, so a miss after a
     // register that stuck is still starting.
@@ -196,7 +233,7 @@ export function createDarwinIntegration(
       }
     },
 
-    async start(config: ShellConfig) {
+    async start(config: ShellConfig, opts: StartOptions = {}) {
       if (!agentInstalled()) {
         state = 'unsupported'
         log.info('mount', 'no_domain_agent', { domainId: config.domainId })
@@ -206,12 +243,13 @@ export function createDarwinIntegration(
       // Observable while the agent runs below, which is what the status surface
       // shows instead of reporting no mount at all.
       state = 'starting'
+      const keep = registered && domainId === config.domainId
       displayName = config.displayName
       domainId = config.domainId
       registered = false
       confirmed = true
       stopping = false
-      const run = register(config)
+      const run = register(config, opts, keep)
       starting = run
       try {
         await run
