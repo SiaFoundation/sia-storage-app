@@ -16,6 +16,10 @@ import { join } from 'node:path'
 const calls: string[][] = []
 let fails = false
 let listFails = false
+/** How many registers the helper fails before it succeeds. */
+let registerFailures = 0
+/** Set, each register waits on it, so a test can quit while one runs. */
+let registerGate: Promise<void> | null = null
 /** What each `list` answers, in order, before falling back to the registered domain. */
 let listAnswers: string[][] = []
 /** Stands in for the bare agent the packaging installs. Each test writes it or leaves it out. */
@@ -29,6 +33,11 @@ mock.module('./agent', () => ({
   runAgent: async (args: string[]) => {
     calls.push(args)
     if (fails) throw new Error('helper refused')
+    if (args[0] === 'register' && registerGate) await registerGate
+    if (args[0] === 'register' && registerFailures > 0) {
+      registerFailures -= 1
+      throw new Error('helper refused')
+    }
     if (listFails && args[0] === 'list') throw new Error('helper refused')
     // start() re-reads the list to confirm the registration stuck.
     if (args[0] === 'list') return { ok: true, domains: listAnswers.shift() ?? ['sia-dev'] }
@@ -141,6 +150,7 @@ describe('a register the system does not keep', () => {
     fails = false
     listFails = false
     listAnswers = []
+    registerFailures = 0
     writeFileSync(finderAgent, '')
   })
 
@@ -160,6 +170,44 @@ describe('a register the system does not keep', () => {
     ])
     expect(platform.status()).not.toBe('error')
     expect(platform.mount()).toEqual({ id: 'sia-dev', adapterConfig: finderAgent })
+  })
+
+  it('gives up after one register the helper fails unless asked to retry, so launch is not held up', async () => {
+    registerFailures = 10
+    const platform = createDarwinIntegration([0, 0])
+
+    await platform.start(config)
+
+    expect(calls).toEqual([['register', 'sia-dev', 'Sia']])
+    expect(platform.status()).toBe('error')
+    expect(platform.mount()).toBeNull()
+  })
+
+  it('registers again after the helper fails when asked to, and shows the folder once one sticks', async () => {
+    registerFailures = 2
+    const platform = createDarwinIntegration([0, 0, 0])
+
+    await platform.start(config, { retryFailed: true })
+
+    expect(calls).toEqual([
+      ['register', 'sia-dev', 'Sia'],
+      ['register', 'sia-dev', 'Sia'],
+      ['register', 'sia-dev', 'Sia'],
+      ['list'],
+    ])
+    expect(platform.status()).not.toBe('error')
+    expect(platform.mount()).toEqual({ id: 'sia-dev', adapterConfig: finderAgent })
+  })
+
+  it('reports an error once the helper has failed on every register', async () => {
+    registerFailures = 10
+    const platform = createDarwinIntegration([0, 0])
+
+    await platform.start(config, { retryFailed: true })
+
+    expect(calls.filter(([verb]) => verb === 'register')).toHaveLength(3)
+    expect(platform.status()).toBe('error')
+    expect(platform.mount()).toBeNull()
   })
 
   it('reports an error once every register has failed to stick', async () => {
@@ -186,6 +234,54 @@ describe('a register the system does not keep', () => {
     // A register after the hide would put the folder back in Finder with the
     // app gone.
     expect(calls).toEqual([['register', 'sia-dev', 'Sia'], ['list'], ['hide', 'sia-dev']])
+    expect(platform.mount()).toBeNull()
+  })
+
+  it('keeps a folder registered when the helper fails every register of a remount', async () => {
+    const platform = createDarwinIntegration([0, 0])
+    await platform.start(config)
+    registerFailures = 10
+
+    await platform.start(config, { retryFailed: true })
+
+    expect(calls.filter(([verb]) => verb === 'register')).toHaveLength(4)
+    expect(platform.status()).not.toBe('error')
+    expect(platform.mount()).toEqual({ id: 'sia-dev', adapterConfig: finderAgent })
+  })
+
+  it('reports an error when a remount finds the domain gone from the list', async () => {
+    const platform = createDarwinIntegration([0, 0])
+    await platform.start(config)
+    listAnswers = [[], [], []]
+
+    await platform.start(config, { retryFailed: true })
+
+    expect(platform.status()).toBe('error')
+    expect(platform.mount()).toBeNull()
+  })
+
+  it('does not check the list after a register the app quit during, so the quit does not wait on it', async () => {
+    let release!: () => void
+    registerGate = new Promise((resolve) => {
+      release = resolve
+    })
+    const platform = createDarwinIntegration([0])
+
+    try {
+      const started = platform.start(config)
+      while (calls.length < 1) await new Promise((resolve) => setTimeout(resolve, 1))
+      const stopped = platform.stop()
+      release()
+      await started
+      await stopped
+    } finally {
+      registerGate = null
+    }
+
+    expect(calls).toEqual([
+      ['register', 'sia-dev', 'Sia'],
+      ['hide', 'sia-dev'],
+    ])
     expect(platform.mount()).toBeNull()
   })
 })
