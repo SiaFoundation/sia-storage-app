@@ -43,6 +43,7 @@ function status(over: Partial<Status> = {}): Status {
     syncGate: 'idle',
     connected: true,
     connectionError: null,
+    connectionProblem: null,
     indexerUrl: 'https://sia.storage',
     domain: 'mounted',
     daemonReachable: true,
@@ -225,19 +226,59 @@ describe('what the status line says', () => {
     expect(activity(s)).toBe('Up to date')
   })
 
-  it('keeps trying in orange and gives up in red', () => {
-    const trying = status({ connected: false })
-    const stopped = status({ connected: false, connectionError: 'Could not reach sia.storage' })
+  it('names each way of not being connected, in orange while it keeps trying and red once it needs the user', () => {
+    const disconnected = (over: Partial<Status>) => {
+      const s = status({ connected: false, ...over })
+      return [activity(s), activityDetail(s), indicator(s), working(s), connectionLabel(s)]
+    }
+    const unreachable = { connectionError: 'Could not reach sia.storage' }
 
-    expect(activity(trying)).toBe('Connecting to indexer')
-    expect(activityDetail(trying)).toBeNull()
-    expect(indicator(trying)).toBe('orange')
-    expect(working(trying)).toBe(true)
+    expect(disconnected({})).toEqual(['Connecting to indexer', null, 'orange', true, 'Connecting'])
+    expect(disconnected({ ...unreachable, connectionProblem: 'unreachable' })).toEqual([
+      "Can't reach indexer",
+      'Sia Storage will keep trying',
+      'orange',
+      true,
+      "Can't reach",
+    ])
+    expect(
+      disconnected({
+        connectionError: 'No account on this device',
+        connectionProblem: 'no-account',
+      }),
+    ).toEqual(['Not signed in', null, 'red', false, 'Not signed in'])
+    expect(
+      disconnected({
+        connectionError: "sia.storage refused this device's sign-in",
+        connectionProblem: 'key-refused',
+      }),
+    ).toEqual([
+      'Indexer refused sign-in',
+      "sia.storage refused this Mac's sign-in",
+      'red',
+      false,
+      'Refused',
+    ])
+    expect(
+      disconnected({
+        connectionError: 'The indexer connection produced no client',
+        connectionProblem: 'no-client',
+      }),
+    ).toEqual([
+      'Indexer not connected',
+      'The indexer connection produced no client',
+      'red',
+      false,
+      'Not connected',
+    ])
+  })
 
-    expect(activity(stopped)).toBe('Indexer not connected')
-    expect(activityDetail(stopped)).toBe('Could not reach sia.storage')
-    expect(indicator(stopped)).toBe('red')
-    expect(working(stopped)).toBe(false)
+  it('reads a reason with no kind, from a daemon that sends none, as not connected', () => {
+    const s = status({ connected: false, connectionError: 'Could not reach sia.storage' })
+
+    expect(activity(s)).toBe('Indexer not connected')
+    expect(activityDetail(s)).toBe('Could not reach sia.storage')
+    expect(indicator(s)).toBe('red')
   })
 })
 
@@ -246,16 +287,33 @@ describe('what the status line says', () => {
  * decision, so they cannot describe different things at once.
  */
 describe('what the status line says when pointed at', () => {
-  it('names the host it cannot reach and what to do', () => {
-    const s = status({ connected: false, connectionError: 'Could not reach sia.storage' })
+  it('names the host it cannot reach and says it keeps trying', () => {
+    const s = status({
+      connected: false,
+      connectionError: 'Could not reach sia.storage',
+      connectionProblem: 'unreachable',
+    })
 
     expect(activityHelp(s)).toBe(
-      'Sia Storage cannot reach sia.storage, so nothing is syncing. Quit and reopen the app to try again.',
+      'Sia Storage cannot reach sia.storage, so nothing is syncing. This Mac may be offline. It keeps trying, waiting longer after each attempt.',
+    )
+  })
+
+  it('says to sign in again when the indexer refuses this Mac', () => {
+    const s = status({ connected: false, connectionError: 'x', connectionProblem: 'key-refused' })
+
+    expect(activityHelp(s)).toBe(
+      "sia.storage refused this Mac's sign-in. Check that the date and time on this Mac are right, then quit and reopen the app. If it is still refused, this Mac's access may have been removed from your account. Then choose Sign Out… from the More menu and sign in again, which deletes files still waiting to upload.",
     )
   })
 
   it('never echoes an indexer URL it could not parse', () => {
-    const s = status({ connected: false, connectionError: 'no', indexerUrl: 'user:pw@nowhere' })
+    const s = status({
+      connected: false,
+      connectionError: 'no',
+      connectionProblem: 'unreachable',
+      indexerUrl: 'user:pw@nowhere',
+    })
 
     expect(activityHelp(s)).toContain('cannot reach the indexer,')
     expect(activityHelp(s)).not.toContain('pw')
@@ -399,6 +457,9 @@ describe('the rows the window adds', () => {
     expect(connectionLabel(status({ connected: false }))).toBe('Connecting')
     expect(connectionLabel(status({ connected: false, connectionError: 'no' }))).toBe(
       'Not connected',
+    )
+    expect(connectionLabel(status({ connected: false, connectionProblem: 'unreachable' }))).toBe(
+      "Can't reach",
     )
     expect(connectionLabel(status({ daemonReachable: false }))).toBe('Not running')
   })
@@ -583,14 +644,36 @@ describe('setup after signing in', () => {
 
   it('puts the reason under a step that failed', () => {
     const steps = setupSteps(
-      fresh({ connected: false, connectionError: 'Could not reach sia.storage' }),
+      fresh({
+        connected: false,
+        connectionError: "sia.storage refused this device's sign-in",
+        connectionProblem: 'key-refused',
+      }),
       'Sia Storage Dev',
     )
 
     expect(steps[0].state).toBe('failed')
-    expect(steps[0].detail).toBe('Could not reach sia.storage')
+    expect(steps[0].detail).toBe("sia.storage refused this Mac's sign-in")
     expect(steps[2].state).toBe('waiting')
     expect(setupFailed(steps)).toBe(true)
+  })
+
+  it('waits on the account step, without failing, while the indexer cannot be reached', () => {
+    const steps = setupSteps(
+      fresh({
+        connected: false,
+        connectionError: 'Could not reach sia.storage',
+        connectionProblem: 'unreachable',
+      }),
+      'Sia Storage Dev',
+    )
+
+    expect(steps[0]).toMatchObject({
+      label: 'Waiting to reach sia.storage',
+      state: 'active',
+      detail: null,
+    })
+    expect(setupFailed(steps)).toBe(false)
   })
 
   it('fails the Finder step when macOS refuses the folder', () => {

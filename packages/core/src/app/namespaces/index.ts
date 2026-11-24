@@ -164,6 +164,7 @@ export function createAppService(adapters: AppServiceAdapters): AppServiceResult
   let connectionState: ConnectionState = {
     isConnected: false,
     connectionError: null,
+    connectionProblem: null,
     isAuthing: false,
     isReconnecting: false,
   }

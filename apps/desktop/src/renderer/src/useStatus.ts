@@ -276,6 +276,7 @@ export function useStatus({ watch = false }: { watch?: boolean } = {}): Status {
     syncGate: sync.data?.syncGateStatus ?? 'unknown',
     connected: connection.data?.isConnected ?? false,
     connectionError: connection.data?.connectionError ?? null,
+    connectionProblem: connection.data?.connectionProblem ?? null,
     indexerUrl: indexer.data ?? '',
     domain: shell.domain,
     daemonReachable: shell.daemonReachable,

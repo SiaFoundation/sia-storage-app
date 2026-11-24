@@ -7,7 +7,9 @@ export type { FileEntry, FlushRecord }
 
 export async function initializeUploader(): Promise<void> {
   const currentManager = getUploadManager()
-  if (currentManager) {
+  // Before its first initialize the manager holds only files queued while
+  // offline, which shutdown() would drop and initialize() queues.
+  if (currentManager?.initialized) {
     await currentManager.shutdown()
   }
   internal().initUploader()

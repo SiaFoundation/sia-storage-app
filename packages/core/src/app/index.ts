@@ -12,6 +12,7 @@ export type {
   SwrCacheBy,
 } from './service'
 export type {
+  ConnectionProblem,
   ConnectionState,
   DownloadEntry,
   DownloadPriority,

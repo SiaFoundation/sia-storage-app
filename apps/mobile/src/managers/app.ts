@@ -317,6 +317,7 @@ function resetAllStores() {
   app().connection.setState({
     isConnected: false,
     connectionError: null,
+    connectionProblem: null,
     isAuthing: false,
     isReconnecting: false,
   })

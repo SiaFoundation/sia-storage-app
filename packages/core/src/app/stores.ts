@@ -93,6 +93,17 @@ export type DownloadsState = {
   downloads: Record<string, DownloadEntry>
 }
 
+/**
+ * Why a connect did not leave the app signed in.
+ *
+ * - `unreachable`: the indexer did not answer, and the daemon keeps trying.
+ * - `no-account`: this device holds no app key for the indexer.
+ * - `key-refused`: the indexer answered and refused the sign-in, as it does
+ *   for a key it no longer accepts and for a request signed by a clock that is off.
+ * - `no-client`: the indexer accepted the key and the SDK produced no client.
+ */
+export type ConnectionProblem = 'unreachable' | 'no-account' | 'key-refused' | 'no-client'
+
 /** State of the app's signed-in client for the indexer. */
 export type ConnectionState = {
   /**
@@ -103,6 +114,12 @@ export type ConnectionState = {
    */
   isConnected: boolean
   connectionError: string | null
+  /**
+   * What kind of failure `connectionError` describes, for a client to word
+   * and to tell a problem that clears itself from one that needs the user.
+   * Only the daemon sets it, so on mobile it stays null beside its own text.
+   */
+  connectionProblem: ConnectionProblem | null
   /** Whether an authentication handshake is in progress. */
   isAuthing: boolean
   isReconnecting: boolean

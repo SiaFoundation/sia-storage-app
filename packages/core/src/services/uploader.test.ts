@@ -1,5 +1,5 @@
 import type { AppService, AppServiceInternal } from '../app/service'
-import { PACKER_IDLE_TIMEOUT, UPLOAD_YIELD_POLL_MS } from '../config'
+import { PACKER_IDLE_TIMEOUT, REPEAT_SAVE_QUIET, UPLOAD_YIELD_POLL_MS } from '../config'
 import { TransferMemoryBudget } from './transferMemoryBudget'
 import { UploadManager } from './uploader'
 
@@ -219,6 +219,71 @@ describe('UploadManager and the memory budget', () => {
     await run
     expect(added).toEqual(['a', 'b'])
 
+    await manager.shutdown()
+    held.releasePoll(false)
+    await jest.advanceTimersByTimeAsync(0)
+  })
+})
+
+describe('UploadManager before initialize', () => {
+  beforeEach(() => {
+    jest.useFakeTimers()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  const entry = (fileId: string) => ({
+    fileId,
+    fileUri: `file:///${fileId}`,
+    size: 10,
+    file: { id: fileId, kind: 'file' } as never,
+  })
+
+  it('keeps files queued before it starts, and queues all but the withdrawn ones by id once it does', async () => {
+    const held = createHeldPollApp()
+    const enqueueByIds = jest.fn().mockResolvedValue({ queued: 2, skipped: 0 })
+    const app = { ...held.app, uploader: { enqueueByIds } } as unknown as AppService
+    const manager = new UploadManager()
+
+    expect(manager.enqueue([entry('a'), entry('b'), entry('a')])).toBe(2)
+    expect(manager.enqueue([entry('a')])).toBe(0)
+    expect(manager.withdraw('b')).toBe('withdrawn')
+    expect(manager.withdraw('b')).toBe('absent')
+    // The first save of a file is not held, so the second one is, and the
+    // quiet period releases it before the uploader has started.
+    expect(manager.holdSave('stack', 'v1')).toBe(false)
+    expect(manager.holdSave('stack', 'v2')).toBe(true)
+    await jest.advanceTimersByTimeAsync(REPEAT_SAVE_QUIET)
+    expect(enqueueByIds).not.toHaveBeenCalled()
+
+    manager.initialize(app, { transferBudget: new TransferMemoryBudget(() => null) } as never, {
+      toFilePath: (uri) => uri,
+    })
+
+    expect(enqueueByIds).toHaveBeenCalledTimes(1)
+    expect(enqueueByIds).toHaveBeenCalledWith(['a', 'v2'])
+    await jest.advanceTimersByTimeAsync(0)
+    await manager.shutdown()
+    held.releasePoll(false)
+    await jest.advanceTimersByTimeAsync(0)
+  })
+
+  it('forgets files queued before it starts when it is shut down first', async () => {
+    const held = createHeldPollApp()
+    const enqueueByIds = jest.fn().mockResolvedValue({ queued: 0, skipped: 0 })
+    const app = { ...held.app, uploader: { enqueueByIds } } as unknown as AppService
+    const manager = new UploadManager()
+
+    manager.enqueue([entry('a')])
+    await manager.shutdown()
+    manager.initialize(app, { transferBudget: new TransferMemoryBudget(() => null) } as never, {
+      toFilePath: (uri) => uri,
+    })
+
+    expect(enqueueByIds).not.toHaveBeenCalled()
+    await jest.advanceTimersByTimeAsync(0)
     await manager.shutdown()
     held.releasePoll(false)
     await jest.advanceTimersByTimeAsync(0)

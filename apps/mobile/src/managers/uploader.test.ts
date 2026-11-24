@@ -1731,6 +1731,7 @@ describe('UploadManager', () => {
     it('shuts down existing manager before re-initializing', async () => {
       const { initializeUploader } = require('./uploader')
       jest.spyOn(require('../stores/appService'), 'getUploadManager').mockReturnValue(manager)
+      jest.spyOn(manager, 'initialized', 'get').mockReturnValue(true)
       // Stubbed: the real initUploader starts the app's own upload manager,
       // whose loop nothing in this test stops, and it keeps jest from exiting.
       const order: string[] = []
@@ -1745,6 +1746,22 @@ describe('UploadManager', () => {
       await initializeUploader()
 
       expect(order).toEqual(['shutdown', 'init', 'shutdown', 'init'])
+    })
+
+    it('queues files enqueued while offline once it first starts', async () => {
+      const { initializeUploader } = require('./uploader')
+      jest.spyOn(require('../stores/appService'), 'getUploadManager').mockReturnValue(manager)
+      const enqueueByIds = jest
+        .spyOn(app().uploader, 'enqueueByIds')
+        .mockResolvedValue({ queued: 1, skipped: 0 })
+      jest.spyOn(internal(), 'initUploader').mockImplementation(() => {
+        manager.initialize(app(), internal(), defaultAdapters())
+      })
+
+      expect(manager.enqueue([createFileEntry('offline-1')])).toBe(1)
+      await initializeUploader()
+
+      expect(enqueueByIds).toHaveBeenCalledWith(['offline-1'])
     })
   })
 

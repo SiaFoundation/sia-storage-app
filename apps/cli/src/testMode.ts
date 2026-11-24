@@ -52,7 +52,7 @@ export function createTestBootstrap(): Bootstrap {
     authAdapters,
     sdkAuth: { adapters: authAdapters, getLastSdk: () => null },
     testSdkAdapter: sdkAdapter,
-    async connect(app) {
+    async connect(app, signal) {
       // On the mock network a device with no account stays disconnected, as it
       // does against a real indexer, which is what puts its sign-in on screen.
       // The key itself is not sent for checking: a device restarted while a
@@ -64,13 +64,19 @@ export function createTestBootstrap(): Bootstrap {
           app.service.connection.setState({
             isConnected: false,
             connectionError: 'No account on this device',
+            connectionProblem: 'no-account',
           })
           return false
         }
       }
       // The mock SDK was attached in createCliAppService, so connecting is the
       // flag plus the uploader the real path starts.
-      app.service.connection.setState({ isConnected: true, connectionError: null })
+      if (signal?.aborted) return false
+      app.service.connection.setState({
+        isConnected: true,
+        connectionError: null,
+        connectionProblem: null,
+      })
       app.internal.initUploader()
       return true
     },
