@@ -186,11 +186,13 @@ export async function register(
   // is shared, so a desktop sign-in has to count.
   await app.settings.setHasOnboarded(true)
 
-  // On its own the daemon wires an SDK only at startup, so it is asked.
-  const { connected } = await sia.connectDaemon()
-  // The phrase is registered by now, so a false is the indexer or the network,
-  // and reporting done would move on with the daemon disconnected.
-  if (!connected) throw new Error(CONNECT_FAILED)
+  // The daemon stops trying to sign in once it finds no account, so it is
+  // asked again now that there is one.
+  const { connected, retrying } = await sia.connectDaemon()
+  // The phrase is registered by now. A daemon that could not reach the indexer
+  // keeps trying, and setup shows it waiting, so only a refusal is a failure
+  // here.
+  if (!connected && !retrying) throw new Error(CONNECT_FAILED)
   onStep('done')
 }
 

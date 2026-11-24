@@ -6,7 +6,7 @@
  * precedence testable without a bridge, a window or a running daemon.
  */
 
-import type { SyncState } from '@siastorage/core/app'
+import type { ConnectionProblem, SyncState } from '@siastorage/core/app'
 import { filesWaitingToUpload, type Uploads } from '@siastorage/core/lib/uploadActivity'
 import { terms } from './terms'
 
@@ -44,8 +44,10 @@ export type Status = {
   syncUpTotal: number
   syncGate: SyncGate
   connected: boolean
-  /** Why the daemon is not connected, when it knows. Null while it is trying. */
+  /** Why the daemon is not connected, as text, when it knows. */
   connectionError: string | null
+  /** What kind of failure `connectionError` is. Null while connected or on the first attempt. */
+  connectionProblem: ConnectionProblem | null
   indexerUrl: string
   domain: DomainState
   daemonReachable: boolean
@@ -165,7 +167,11 @@ export function mountLabel(s: Status): string {
 type Condition =
   | 'checking'
   | 'daemon-down'
-  | 'disconnected'
+  | 'connecting'
+  | 'unreachable'
+  | 'no-account'
+  | 'key-refused'
+  | 'not-connected'
   | 'mount-error'
   | 'mount-absent'
   | 'uploading'
@@ -190,10 +196,30 @@ const notUploaded = (s: Status): number => s.filesNotUploaded + s.olderVersionsN
 
 const waiting = (s: Status): number => filesWaitingToUpload(s.uploads, notUploaded(s))
 
+/**
+ * Which of the ways of not being connected holds. `connecting` and
+ * `unreachable` are still trying, and the rest wait for the user. A reason
+ * with no kind is a daemon from a build that sends no kind.
+ */
+type Disconnected = 'connecting' | 'unreachable' | 'no-account' | 'key-refused' | 'not-connected'
+
+function disconnected(s: Status): Disconnected {
+  switch (s.connectionProblem) {
+    case 'unreachable':
+    case 'no-account':
+    case 'key-refused':
+      return s.connectionProblem
+    case 'no-client':
+      return 'not-connected'
+    default:
+      return s.connectionError ? 'not-connected' : 'connecting'
+  }
+}
+
 function condition(s: Status): Condition {
   if (!s.shellKnown) return 'checking'
   if (!s.daemonReachable) return 'daemon-down'
-  if (!s.connected) return 'disconnected'
+  if (!s.connected) return disconnected(s)
   if (s.domain === 'error') return 'mount-error'
   // The folder was there and is gone, or was never added. `unsupported` is
   // not here: a build that cannot mount has nothing wrong with it.
@@ -219,15 +245,18 @@ function condition(s: Status): Condition {
 export function indicator(s: Status): 'red' | 'orange' | 'green' | 'accent' {
   switch (condition(s)) {
     case 'daemon-down':
+    case 'no-account':
+    case 'key-refused':
+    case 'not-connected':
     case 'mount-error':
     case 'mount-absent':
     case 'storage-full':
       return 'red'
-    // Orange is still trying. A reason means it has stopped.
+    // Orange is still trying.
+    case 'connecting':
+    case 'unreachable':
     case 'upload-failed':
       return 'orange'
-    case 'disconnected':
-      return s.connectionError ? 'red' : 'orange'
     case 'ok':
       return 'green'
     default:
@@ -254,9 +283,16 @@ export function activity(s: Status): string {
       return 'Checking status'
     case 'daemon-down':
       return 'Not running'
-    // A reason means the attempt is over, so it stops saying it is still trying.
-    case 'disconnected':
-      return s.connectionError ? 'Indexer not connected' : 'Connecting to indexer'
+    case 'connecting':
+      return 'Connecting to indexer'
+    case 'unreachable':
+      return "Can't reach indexer"
+    case 'no-account':
+      return 'Not signed in'
+    case 'key-refused':
+      return 'Indexer refused sign-in'
+    case 'not-connected':
+      return 'Indexer not connected'
     case 'mount-error':
     case 'mount-absent':
       return `${terms.fileManager} folder not connected`
@@ -316,7 +352,11 @@ export function activityDetail(s: Status): string | null {
   switch (condition(s)) {
     case 'daemon-down':
       return 'The background service has stopped'
-    case 'disconnected':
+    case 'unreachable':
+      return 'Sia Storage will keep trying'
+    case 'key-refused':
+      return `${indexerHost(s) ?? 'The indexer'} refused this ${terms.computer}'s sign-in`
+    case 'not-connected':
       return s.connectionError
     case 'mount-error':
       return 'macOS could not add the folder'
@@ -344,10 +384,19 @@ export function activityHelp(s: Status): string {
       return `Asking the background service and ${terms.fileManager} how things stand.`
     case 'daemon-down':
       return "Sia Storage's background service is not answering, so nothing is syncing. Open Logs from the More menu for the reason, or quit and reopen the app."
-    case 'disconnected':
-      return s.connectionError
-        ? `Sia Storage cannot reach ${host}, so nothing is syncing. Quit and reopen the app to try again.`
-        : `Reaching ${host}.`
+    case 'connecting':
+      return `Reaching ${host}.`
+    case 'unreachable':
+      return `Sia Storage cannot reach ${host}, so nothing is syncing. This ${terms.computer} may be offline. It keeps trying, waiting longer after each attempt.`
+    case 'no-account':
+      return `This ${terms.computer} is not signed in to an account. Open Sia Storage to sign in.`
+    // The indexer gives the same answer for a key it no longer accepts and for
+    // a request signed by a clock that is off, so the fix that loses nothing
+    // comes first.
+    case 'key-refused':
+      return `${host} refused this ${terms.computer}'s sign-in. Check that the date and time on this ${terms.computer} are right, then quit and reopen the app. If it is still refused, this ${terms.computer}'s access may have been removed from your account. Then choose Sign Out… from the More menu and sign in again, which deletes files still waiting to upload.`
+    case 'not-connected':
+      return `Sia Storage could not connect to ${host}, so nothing is syncing. Open Logs from the More menu for the reason, or quit and reopen the app.`
     case 'mount-error':
     case 'mount-absent':
       return `The Sia Storage folder is not in ${terms.fileManager}. Quit and reopen the app to add it again.`
@@ -391,8 +440,10 @@ export function activityProgress(s: Status): number | null {
 }
 
 /** Whether something is under way, which is what the trailing dots animate on. */
-export const working = (s: Status): boolean =>
-  indicator(s) === 'accent' || (condition(s) === 'disconnected' && !s.connectionError)
+export const working = (s: Status): boolean => {
+  const c = condition(s)
+  return indicator(s) === 'accent' || c === 'connecting' || c === 'unreachable'
+}
 
 /**
  * How much of the library has a copy on the network. `done` is every file
@@ -422,7 +473,18 @@ export function metadataLabel(s: Status): string {
 export function connectionLabel(s: Status): string {
   if (s.shellKnown && !s.daemonReachable) return 'Not running'
   if (s.connected) return 'Connected'
-  return s.connectionError ? 'Not connected' : 'Connecting'
+  switch (disconnected(s)) {
+    case 'connecting':
+      return 'Connecting'
+    case 'unreachable':
+      return "Can't reach"
+    case 'no-account':
+      return 'Not signed in'
+    case 'key-refused':
+      return 'Refused'
+    case 'not-connected':
+      return 'Not connected'
+  }
 }
 
 export type StepState = 'waiting' | 'active' | 'done' | 'failed' | 'skipped'
@@ -452,10 +514,21 @@ function accountStep(s: Status): SetupStep {
     }
   }
   if (s.connected) return { ...step, label: `Connected to ${host}`, state: 'done' }
-  if (s.connectionError) {
-    return { ...step, label: `Connecting to ${host}`, state: 'failed', detail: s.connectionError }
+  const failed = (detail: string | null) =>
+    ({ ...step, label: `Connecting to ${host}`, state: 'failed', detail }) as const
+  switch (disconnected(s)) {
+    case 'connecting':
+      return { ...step, label: `Connecting to ${host}`, state: 'active' }
+    // Still trying, so not a failure: a sign-in made while offline lands here.
+    case 'unreachable':
+      return { ...step, label: `Waiting to reach ${host}`, state: 'active' }
+    case 'no-account':
+      return failed(`No account on this ${terms.computer}`)
+    case 'key-refused':
+      return failed(`${host} refused this ${terms.computer}'s sign-in`)
+    case 'not-connected':
+      return failed(s.connectionError)
   }
-  return { ...step, label: `Connecting to ${host}`, state: 'active' }
 }
 
 function finderStep(s: Status, finderName: string): SetupStep {

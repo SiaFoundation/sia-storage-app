@@ -2,11 +2,12 @@ import { existsSync } from 'node:fs'
 import { uint8ToHex } from '@siastorage/core'
 import type { DatabaseAdapter, SdkAdapter, SdkAuthAdapters } from '@siastorage/core/adapters'
 // oxlint-disable-next-line no-restricted-imports -- CLI daemon needs internal API to set SDK
-import type { AppService, AppServiceInternal } from '@siastorage/core/app'
+import type { AppService, AppServiceInternal, ConnectionProblem } from '@siastorage/core/app'
 import { createAppService } from '@siastorage/core/app'
 import { APP_META, FS_EVICTABLE_MIN_AGE, USED_AT_UPDATE_INTERVAL } from '@siastorage/core/config'
 import { runMigrations } from '@siastorage/core/db'
 import { coreMigrations, sortMigrations } from '@siastorage/core/db/migrations'
+import { getErrorMessage } from '@siastorage/core/lib/errors'
 import { recordForcedReset } from '@siastorage/core/lib/forcedReset'
 import type { FsIOAdapter } from '@siastorage/core/services/fsFileUri'
 import type { UploadManager } from '@siastorage/core/services/uploader'
@@ -56,8 +57,12 @@ export type Bootstrap = {
   sdkAuth: NodeSdkAuthResult
   /** Set only when running with `SIA_TEST_MODE=1` — pre-attached during bootstrap. */
   testSdkAdapter?: SdkAdapter
-  /** Performs the SDK connection (real handshake or test-mode short-circuit). */
-  connect: (app: CliApp) => Promise<boolean>
+  /**
+   * Performs the SDK connection (real handshake or test-mode short-circuit).
+   * Once `signal` is aborted, a connect still waiting on the indexer returns
+   * false without attaching the SDK or starting the uploader.
+   */
+  connect: (app: CliApp, signal?: AbortSignal) => Promise<boolean>
 }
 
 async function buildBootstrap(): Promise<Bootstrap> {
@@ -73,31 +78,58 @@ function createRealBootstrap(): Bootstrap {
   return {
     authAdapters: sdkAuth.adapters,
     sdkAuth,
-    async connect(app) {
+    async connect(app, signal) {
       const indexerURL = await app.service.settings.getIndexerURL()
-      // Each failure records why, so a client can tell a connection still being
-      // attempted from one that never will be.
-      const fail = (why: string) => {
-        app.service.connection.setState({ isConnected: false, connectionError: why })
+      // Host only: this text reaches the desktop tray verbatim, and a custom
+      // indexer URL can carry credentials.
+      const host = hostOf(indexerURL)
+      // Each failure records what kind it is, so a client can tell a
+      // connection still being attempted from one that needs the user.
+      const fail = (problem: ConnectionProblem, why: string) => {
+        app.service.connection.setState({
+          isConnected: false,
+          connectionError: why,
+          connectionProblem: problem,
+        })
         return false
       }
 
       const keyBytes = await app.service.auth.getAppKey(indexerURL)
-      if (!keyBytes) return fail('No account on this device')
+      if (!keyBytes) return fail('no-account', 'No account on this device')
 
       const keyHex = uint8ToHex(new Uint8Array(keyBytes))
-      await sdkAuth.adapters.createBuilder(indexerURL, JSON.stringify(APP_META))
-
-      const connected = await sdkAuth.adapters.connectWithKey(keyHex)
-      // Host only: this text reaches the desktop tray verbatim, and a custom
-      // indexer URL can carry credentials.
-      if (!connected) return fail(`Could not reach ${hostOf(indexerURL)}`)
+      let connected: boolean
+      try {
+        await sdkAuth.adapters.createBuilder(indexerURL, JSON.stringify(APP_META))
+        connected = await sdkAuth.adapters.connectWithKey(keyHex)
+      } catch (e) {
+        // indexd answers a correctly signed request for a deleted account, or
+        // a key issued before its database was replaced, with "unknown
+        // account", and the SDK throws it as text. Asking again gets the same
+        // answer, so it is a refusal rather than a failure to retry.
+        if (getErrorMessage(e).toLowerCase().includes('unknown account')) {
+          return fail('key-refused', `${host} refused this device's sign-in`)
+        }
+        // Otherwise the SDK throws when the indexer does not answer, and
+        // returns false once it has answered and refused the key. The caller
+        // retries what throws, so it is rethrown after recording.
+        if (!signal?.aborted) fail('unreachable', `Could not reach ${host}`)
+        throw e
+      }
+      // Shutdown aborts the signal after the uploader has drained and before
+      // the database closes, and starting the uploader here would race both.
+      if (signal?.aborted) return false
+      if (!connected) return fail('key-refused', `${host} refused this device's sign-in`)
 
       const sdk = sdkAuth.getLastSdk()
-      if (!sdk) return fail('The indexer connection produced no client')
+      if (!sdk) return fail('no-client', 'The indexer connection produced no client')
 
       app.internal.setSdk(createNodeSdkAdapter(sdk))
-      app.service.connection.setState({ isConnected: true, connectionError: null })
+      app.service.connection.setState({
+        isConnected: true,
+        connectionError: null,
+        connectionProblem: null,
+      })
       app.internal.initUploader()
       return true
     },
@@ -176,6 +208,6 @@ export async function createCliAppService(
 }
 
 /** Performs the SDK connection chosen at bootstrap (real or test-mode). */
-export function connectSdk(app: CliApp): Promise<boolean> {
-  return app.bootstrap.connect(app)
+export function connectSdk(app: CliApp, signal?: AbortSignal): Promise<boolean> {
+  return app.bootstrap.connect(app, signal)
 }

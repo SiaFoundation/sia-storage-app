@@ -197,8 +197,21 @@ export class UploadManager {
    * again at once.
    */
   private retries = new Map<string, { failures: number; retryAt: number; network: boolean }>()
+  /**
+   * Ids of files queued before initialize(), held saves released then among
+   * them. The desktop daemon serves Finder while it signs in, and stays signed
+   * out while offline, so a Finder save can be queued before the uploader has
+   * an app to register it with. initialize() queues them through
+   * `enqueueByIds`, which reads each file again, so one trashed in the
+   * meantime is dropped rather than uploaded.
+   */
+  private early = new Set<string>()
   /** Finder saves held back because the file was saved again moments before. */
   private repeatSaves = new RepeatSaveHold((fileId) => {
+    if (!this.app) {
+      this.early.add(fileId)
+      return
+    }
     this.app.uploader.enqueueByIds([fileId]).catch((e) => {
       logger.warn('uploadManager', 'held_save_enqueue_failed', { fileId, error: e as Error })
     })
@@ -272,6 +285,16 @@ export class UploadManager {
         })()
       : null
     this.startLoop()
+    if (this.early.size > 0) {
+      const ids = [...this.early]
+      this.early.clear()
+      app.uploader.enqueueByIds(ids).catch((e) => {
+        logger.warn('uploadManager', 'early_enqueue_failed', {
+          count: ids.length,
+          error: e as Error,
+        })
+      })
+    }
   }
 
   /**
@@ -280,6 +303,16 @@ export class UploadManager {
    * it twice. Returns how many files it added.
    */
   enqueue(files: FileEntry[]): number {
+    if (!this.app) {
+      let added = 0
+      for (const f of files) {
+        if (this.early.has(f.fileId)) continue
+        this.repeatSaves.drop(f.fileId)
+        this.early.add(f.fileId)
+        added++
+      }
+      return added
+    }
     const fresh = this.notActive(files)
     if (fresh.length === 0) return 0
     // A held save asked for directly goes now, like a file waiting to retry.
@@ -310,6 +343,10 @@ export class UploadManager {
    * poll takes it again only while auto-scan uploads are on.
    */
   withdraw(fileId: string): 'held' | 'withdrawn' | 'absent' {
+    if (!this.app) {
+      const queued = this.early.delete(fileId)
+      return this.repeatSaves.drop(fileId) || queued ? 'withdrawn' : 'absent'
+    }
     const status = this.app.uploads.getEntry(fileId)?.status
     // A Finder save held back for a repeat save has no uploads-store entry
     // yet, and dropping its hold takes it out of the uploader the same way.
@@ -499,6 +536,7 @@ export class UploadManager {
     }
     this.explicitQueue = []
     this.polledFiles = []
+    this.early.clear()
     this.retries.clear()
     // Like the retry schedule, so the next loop's poll uploads a held save at once.
     this.repeatSaves.clear()
@@ -551,6 +589,11 @@ export class UploadManager {
 
   get isSuspended(): boolean {
     return this._suspended
+  }
+
+  /** Whether initialize() has run since the manager was made or reset. */
+  get initialized(): boolean {
+    return this.app != null
   }
 
   /** What the open packers may peak at, which downloads leave room for. */
@@ -787,6 +830,7 @@ export class UploadManager {
     this.uploadingPacker = null
     this.explicitQueue = []
     this.polledFiles = []
+    this.early.clear()
     this.retries.clear()
     this.repeatSaves.clear()
     this.app = null!

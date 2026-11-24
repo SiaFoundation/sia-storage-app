@@ -2,15 +2,16 @@ import { describe, expect, it, mock } from 'bun:test'
 import type { AppService } from '@siastorage/core/app'
 
 let daemonUp = true
+let connectAnswer = { connected: true, retrying: false }
 mock.module('./api', () => ({
   sia: {
     daemonReachable: async () => daemonUp,
     openUrl: async () => {},
-    connectDaemon: async () => ({ connected: true }),
+    connectDaemon: async () => connectAnswer,
   },
 }))
 
-const { checkPhrase, DAEMON_DOWN, REGISTER_FAILED, register, requestApproval } =
+const { checkPhrase, CONNECT_FAILED, DAEMON_DOWN, REGISTER_FAILED, register, requestApproval } =
   await import('./pairing')
 
 type Builder = Partial<AppService['auth']['builder']>
@@ -69,5 +70,17 @@ describe('pairing', () => {
     daemonUp = false
     await expect(register(app, 'phrase', () => {})).rejects.toThrow(DAEMON_DOWN)
     daemonUp = true
+  })
+
+  it('finishes signing in while the daemon keeps trying to reach the indexer, and fails on a refusal', async () => {
+    const steps: string[] = []
+
+    connectAnswer = { connected: false, retrying: true }
+    await register(fakeApp({}), 'phrase', (step) => steps.push(step))
+    expect(steps.at(-1)).toBe('done')
+
+    connectAnswer = { connected: false, retrying: false }
+    await expect(register(fakeApp({}), 'phrase', () => {})).rejects.toThrow(CONNECT_FAILED)
+    connectAnswer = { connected: true, retrying: false }
   })
 })

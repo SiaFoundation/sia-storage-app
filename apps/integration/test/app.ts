@@ -141,7 +141,11 @@ export interface TestAppOptions {
 export interface TestApp {
   /** The read-ahead each download asked the SDK for, in the order they ran. */
   downloadChunks: number[]
-  start(): Promise<void>
+  /**
+   * `uploader: false` leaves the uploader unstarted, as the desktop daemon's
+   * is until a sign-in succeeds. `internal.initUploader()` starts it.
+   */
+  start(opts?: { uploader?: boolean }): Promise<void>
   shutdown(): Promise<void>
   pause(): void
   resume(): void
@@ -455,13 +459,13 @@ export function createTestApp(
     thumbnailScanner,
     tempDir,
 
-    async start() {
+    async start(opts) {
       await testDb.open()
       await appService.optimize()
       internal.setSdk(testSdkAdapter)
       appService.connection.setState({ isConnected: true })
       await appService.settings.setIndexerURL(INDEXER_URL)
-      internal.initUploader()
+      if (opts?.uploader !== false) internal.initUploader()
       dbOptimize.init()
       syncDown.init()
       syncUp.init()

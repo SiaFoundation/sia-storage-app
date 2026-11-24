@@ -164,31 +164,57 @@ export default defineScenario({
     // The test daemon never loses its connection on its own, so the state a
     // failed connection leaves is set directly. What is checked is how the app
     // shows it, in both places.
-    await step('the indexer connection is lost', () =>
+    await step('the indexer stops answering', () =>
       mac.call('connection.setState', {
         isConnected: false,
         connectionError: 'Could not reach sia.storage',
+        connectionProblem: 'unreachable',
       }),
     )
-    await step('the status line names the indexer as the problem', () =>
-      window.waitFor({ text: 'Indexer not connected' }, 30_000),
+    await step('the status line says the indexer cannot be reached', () =>
+      window.waitFor({ text: "Can't reach indexer" }, 30_000),
     )
-    await capture('indexer-not-connected', ['mac'])
+    await capture('indexer-unreachable', ['mac'])
     checkEqual(
-      'the reason is shown under it, in the window and in the popover',
+      'it says it keeps trying, in the window and in the popover',
       {
         window: await window.read({ id: 'status-detail' }),
         popover: await popover.read({ id: 'status-detail' }),
         popoverLine: await popover.read({ id: 'status-message' }),
       },
       {
-        window: 'Could not reach sia.storage',
-        popover: 'Could not reach sia.storage',
-        popoverLine: 'Indexer not connected',
+        window: 'Sia Storage will keep trying',
+        popover: 'Sia Storage will keep trying',
+        popoverLine: "Can't reach indexer",
+      },
+    )
+    await step('the indexer refuses this Mac', () =>
+      mac.call('connection.setState', {
+        isConnected: false,
+        connectionError: "sia.storage refused this device's sign-in",
+        connectionProblem: 'key-refused',
+      }),
+    )
+    await step('the status line names the refusal', () =>
+      window.waitFor({ text: 'Indexer refused sign-in' }, 30_000),
+    )
+    checkEqual(
+      'the reason is shown under it, in the window and in the popover',
+      {
+        window: await window.read({ id: 'status-detail' }),
+        popover: await popover.read({ id: 'status-detail' }),
+      },
+      {
+        window: "sia.storage refused this Mac's sign-in",
+        popover: "sia.storage refused this Mac's sign-in",
       },
     )
     await step('the connection comes back', async () => {
-      await mac.call('connection.setState', { isConnected: true, connectionError: null })
+      await mac.call('connection.setState', {
+        isConnected: true,
+        connectionError: null,
+        connectionProblem: null,
+      })
       await window.waitFor({ text: 'Up to date' }, 30_000)
     })
   },

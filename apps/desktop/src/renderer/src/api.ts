@@ -36,7 +36,8 @@ export type SiaApi = {
   daemonReachable(): Promise<boolean>
   /** Whether this Mac has an account, or null when the daemon could not be asked. */
   accountState(): Promise<boolean | null>
-  connectDaemon(): Promise<{ connected: boolean }>
+  /** `retrying` is a daemon that could not reach the indexer and keeps trying. */
+  connectDaemon(): Promise<{ connected: boolean; retrying: boolean }>
   shellStatus(): Promise<DomainState>
   /** How far the OS shell has got through writing the library out. */
   materializing(): Promise<Materializing>
