@@ -9,8 +9,8 @@
  * makes (`cloudFiles.ts`), and a watch on the folder for what Windows has no
  * callback for. It prints `ready` once the folder is served, and ends when
  * its standard input closes, which is how the app stops it and what happens
- * when the app dies. `remove` takes the folder away, for sign-out, and
- * leaves behind what `prune` in `folder.ts` keeps.
+ * when the app dies. `remove` takes the folder down at sign-out, as
+ * `teardown.ts` says, and exits 2 while that is not finished.
  *
  * usage: bun main.ts serve <folder> <mount id> <display name> <icon>
  *        bun main.ts remove <folder> <mount id>
@@ -30,6 +30,7 @@ import { getDataDir } from '@siastorage/node-adapters/paths'
 import { connectCloudFiles } from './cloudFiles'
 import { createFolder, prune } from './folder'
 import { registerSyncRoot, syncRootRegistered, unregisterSyncRoot } from './syncRoot'
+import { type SyncRoot, teardown } from './teardown'
 
 /** How often the callbacks Windows queued are taken. A read waits on this. */
 const POLL_MS = 10
@@ -47,9 +48,12 @@ async function serve(root: string, mountId: string, name: string, icon: string):
   if (!socket || !handoffDir) {
     throw new Error('SIA_PROVIDER_SOCKET and SIA_HANDOFF_DIR must be set')
   }
+  // A teardown begun at sign-out is finished first, and its folder never
+  // served. Exiting without `taken` has the app start the provider again
+  // later.
+  if (teardown(root, syncRoot(root, mountId), false) === 'pending') process.exit(1)
   // A folder by this name with files in it that is not the app's sync root
-  // is left as it is. It is the user's own, or what `remove` left at
-  // sign-out, the files that were never sent. The app reads `taken` as a
+  // is the user's own, and is left as it is. The app reads `taken` as a
   // reason not to start the provider again.
   if (existsSync(root) && readdirSync(root).length > 0 && !syncRootRegistered(mountId)) {
     logger.error('provider', 'folder_taken', { root })
@@ -111,6 +115,7 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       let linked = true
       void link.closed.then(() => {
         linked = false
+        folder.detach()
       })
       // The app's setup view shows the folders as being prepared until this rebuild ends.
       await sendIpcCommand(socket, 'warm', { args: ['start'] })
@@ -144,20 +149,24 @@ async function serve(root: string, mountId: string, name: string, icon: string):
   }
 }
 
-/**
- * Unregisters the folder and deletes what the library holds of it. What
- * `prune` keeps is left where it is, in what is then a plain folder.
- */
-function remove(root: string, mountId: string): void {
-  // A folder by this name that was never registered is the user's own.
-  if (!syncRootRegistered(mountId)) return
-  if (existsSync(root)) {
-    // Telling a placeholder from a plain file needs the sync root still registered.
-    const cloud = connectCloudFiles(root)
-    if (!prune(cloud, root)) logger.info('provider', 'kept_unsent_files', { root })
-    cloud.disconnect()
+function syncRoot(root: string, mountId: string): SyncRoot {
+  return {
+    registered: () => syncRootRegistered(mountId),
+    prune: (busy) => {
+      const cloud = connectCloudFiles(root)
+      try {
+        prune(cloud, root, root, null, busy)
+      } finally {
+        cloud.disconnect()
+      }
+    },
+    unregister: () => unregisterSyncRoot(mountId),
   }
-  unregisterSyncRoot(mountId)
+}
+
+/** Takes the folder down, as `teardown.ts` says. */
+function remove(root: string, mountId: string): void {
+  if (teardown(root, syncRoot(root, mountId)) === 'pending') process.exitCode = 2
 }
 
 const [mode, root, mountId, name, icon] = process.argv.slice(2)

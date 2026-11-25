@@ -161,6 +161,10 @@ describe('the File Explorer folder', () => {
   let folder: ReturnType<typeof createFolder>
   /** What the daemon lists, and every call made to it. */
   let library: ProviderItem[]
+  /** The anchor `list` answers with, which names the library a rebuild reads. */
+  let listedFrom = 'anchor-1'
+  /** Runs as the daemon answers a `list`, as a daemon replaced mid-rebuild does. */
+  let whileListing: (() => void) | undefined
   let calls: unknown[][]
   /** The bytes the daemon holds for a file, served to a read. */
   let stored: Map<string, Buffer>
@@ -187,7 +191,8 @@ describe('the File Explorer folder', () => {
     const answer = (): unknown => {
       switch (method) {
         case 'list':
-          return { items: library, anchor: 'anchor-1' }
+          whileListing?.()
+          return { items: library, anchor: listedFrom }
         case 'fetchRange': {
           const [id, dest, offset, length] = args as [string, string, number, number]
           const bytes = (stored.get(id) ?? Buffer.alloc(0)).subarray(offset, offset + length)
@@ -305,6 +310,8 @@ describe('the File Explorer folder', () => {
     base = mkdtempSync(join(tmpdir(), 'windows-folder-'))
     root = join(base, 'Sia Storage')
     handoffDir = join(base, 'handoff')
+    listedFrom = 'anchor-1'
+    whileListing = undefined
     mkdirSync(root)
     mkdirSync(handoffDir)
     windows = fakeCloud()
@@ -623,7 +630,7 @@ describe('the File Explorer folder', () => {
       expect(readdirSync(root)).toEqual(['docs'])
     })
 
-    it("writes a file's signature into its identity when the library next names it, after Windows refused the write as the placeholder was made", async () => {
+    it("writes a file's signature and its library into its identity when the library next names it, after Windows refused the write as the placeholder was made", async () => {
       const early = item('a', 'a.txt', { uploaded: false })
       const update = spyOn(windows.cloud, 'update').mockImplementationOnce(() => false)
       await start([early])
@@ -632,7 +639,23 @@ describe('the File Explorer folder', () => {
 
       await folder.changes(changesOf([early]))
 
-      expect(windows.of(abs('a.txt'))?.identity.split('\n')).toHaveLength(3)
+      expect(windows.of(abs('a.txt'))?.identity.split('\n')).toEqual([
+        'a',
+        'v1',
+        expect.any(String),
+        'anchor-1',
+      ])
+    })
+
+    it('stamps a file with no bytes with the library of the next rebuild when its stamp names none, as one written as the daemon went away does', async () => {
+      const early = item('a', 'a.txt', { uploaded: false })
+      await start([early])
+      const file = windows.of(abs('a.txt'))!
+      file.identity = file.identity.replace(/anchor-1$/, '')
+
+      await folder.refresh()
+
+      expect(file.identity.split('\n')).toEqual(['a', 'v1', expect.any(String), 'anchor-1'])
     })
 
     it('marks in sync a file whose version uploaded, after a restart found it with nothing to tell a save apart', async () => {
@@ -671,6 +694,51 @@ describe('the File Explorer folder', () => {
       expect(readFileSync(abs('a.txt'), 'utf8')).toBe('new!')
     })
 
+    it("applies nothing from the library while the daemon is away, so a version it takes then is stamped with the next rebuild's library", async () => {
+      const v2 = item('a', 'a.txt', { contentVersion: 'v2', uploaded: false })
+      const v3 = item('a', 'a.txt', { contentVersion: 'v3', uploaded: false })
+      await start([item('a', 'a.txt', { uploaded: false })])
+      windows.open.add(abs('a.txt'))
+      await folder.changes(changesOf([v2]))
+      const before = windows.of(abs('a.txt'))?.identity
+      folder.detach()
+
+      windows.open.delete(abs('a.txt'))
+      await event(Callback.closed, 'a', 'a.txt')
+      await folder.changes(changesOf([v3]))
+      expect(windows.of(abs('a.txt'))?.identity).toBe(before)
+
+      library = [v3]
+      await folder.refresh()
+      expect(windows.of(abs('a.txt'))?.identity.split('\n')).toEqual([
+        'a',
+        'v3',
+        expect.any(String),
+        'anchor-1',
+      ])
+    })
+
+    it("stamps a version taken as the daemon's link closes with the library it came from, so the file takes the next version after its bytes arrive", async () => {
+      await start([item('a', 'a.txt', { uploaded: false })])
+      const real = windows.cloud.update
+      // The link closes while the file is given the version, part way through the step.
+      const update = spyOn(windows.cloud, 'update').mockImplementation((...args) => {
+        if (args[2]) folder.detach()
+        return real(...args)
+      })
+      await folder.changes(
+        changesOf([item('a', 'a.txt', { contentVersion: 'v2', uploaded: false })]),
+      )
+      update.mockRestore()
+      await read('a', 'a.txt', 'new!')
+
+      library = [item('a', 'a.txt', { contentVersion: 'v2', uploaded: false })]
+      await folder.refresh()
+      await folder.changes(changesOf([item('a', 'a.txt', { contentVersion: 'v3' })]))
+
+      expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv3', hydrated: false })
+    })
+
     describe('a held file the library stops showing as uploaded', () => {
       const stale = item('a', 'a.txt', { uploaded: false })
 
@@ -688,12 +756,81 @@ describe('the File Explorer folder', () => {
         expect(windows.of(abs('a.txt'))).toMatchObject({ hydrated: true, inSync: false })
       })
 
-      it('is removed when the library drops it, and kept at sign-out', async () => {
-        expect(prune(windows.cloud, root)).toBe(false)
+      /** A reset replaces the library, which then lists the items it has under a new anchor. */
+      const reset = (items: ProviderItem[]) => {
+        library = items
+        listedFrom = 'reset-1'
+        return folder.refresh()
+      }
 
-        await folder.changes(changesOf([], ['a']))
+      it.each<{ name: string; act: () => Promise<unknown>; kept: boolean }>([
+        {
+          name: 'is removed when the library drops it',
+          act: () => folder.changes(changesOf([], ['a'])),
+          kept: false,
+        },
+        {
+          name: 'is removed when a rebuild against the same library drops it',
+          act: () => {
+            library = []
+            return folder.refresh()
+          },
+          kept: false,
+        },
+        {
+          name: 'keeps its bytes when a reset replaced the library and the new one lacks it',
+          act: () => reset([]),
+          kept: true,
+        },
+        {
+          name: 'keeps its bytes through every rebuild after a reset',
+          act: async () => {
+            await reset([])
+            await folder.refresh()
+          },
+          kept: true,
+        },
+        {
+          name: 'keeps its bytes when a reset replaced the library and the new one has another version',
+          act: () => reset([item('a', 'a.txt', { contentVersion: 'v2' })]),
+          kept: true,
+        },
+        {
+          name: 'keeps its bytes when a reset follows a restart, which reads the library from the file',
+          act: async () => {
+            await start([stale])
+            await reset([])
+          },
+          kept: true,
+        },
+        {
+          name: 'is removed when a rebuild against the same library drops it after a restart',
+          act: async () => {
+            await start([stale])
+            library = []
+            await folder.refresh()
+          },
+          kept: false,
+        },
+      ])('$name, and is kept at sign-out', async ({ act, kept }) => {
+        expect(prune(windows.cloud, root)).toBe('unsent')
 
-        expect(readdirSync(root)).toEqual([])
+        await act()
+
+        expect(windows.of(abs('a.txt'))?.hydrated === true).toBe(kept)
+        if (kept) expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
+      })
+
+      it('applies nothing from a list the daemon was replaced part way through, as by a reset, and lists again', async () => {
+        const before = windows.of(abs('a.txt'))?.identity
+        whileListing = () => folder.detach()
+
+        await expect(reset([])).rejects.toThrow('The daemon changed while the folder was listed')
+        expect(windows.of(abs('a.txt'))?.identity).toBe(before)
+
+        whileListing = undefined
+        await folder.refresh()
+        expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
       })
 
       it('is in sync again once the version uploads after a restart', async () => {
@@ -1302,7 +1439,7 @@ describe('the File Explorer folder', () => {
       ])
       await read('b', 'b.txt', 'old!')
 
-      expect(prune(windows.cloud, root)).toBe(true)
+      expect(prune(windows.cloud, root)).toBe('removed')
       expect(existsSync(root)).toBe(false)
     })
 
@@ -1317,27 +1454,110 @@ describe('the File Explorer folder', () => {
       write('docs/a.txt', 'saved and never sent')
       writeFileSync(abs('report.tmp'), 'still being written')
 
-      expect(prune(windows.cloud, root)).toBe(false)
+      expect(prune(windows.cloud, root)).toBe('unsent')
       expect(readdirSync(root).sort()).toEqual(['docs', 'report.tmp'])
       expect(readFileSync(abs('docs/a.txt'), 'utf8')).toBe('saved and never sent')
     })
 
-    it('leaves a file made in a folder while the folder is being emptied', async () => {
+    it.each([
+      {
+        name: 'a library file a program has open',
+        call: 'rmSync',
+        path: 'docs/a.txt',
+        code: 'EBUSY',
+        busy: ['docs/a.txt'],
+      },
+      {
+        name: 'a library file this user may not delete',
+        call: 'rmSync',
+        path: 'docs/a.txt',
+        code: 'EPERM',
+        busy: ['docs/a.txt'],
+      },
+      {
+        name: 'a folder a terminal is in',
+        call: 'rmdirSync',
+        path: 'docs',
+        code: 'EBUSY',
+        busy: [],
+      },
+      {
+        name: 'a folder this user cannot list',
+        call: 'readdirSync',
+        path: 'docs',
+        code: 'EACCES',
+        busy: [],
+      },
+      {
+        name: 'a file already being deleted',
+        call: 'lstatSync',
+        path: 'docs/a.txt',
+        code: 'EPERM',
+        busy: [],
+      },
+    ] as const)(
+      'answers busy for $name, beside a file never sent, and lists each library file to delete later',
+      async ({ call, path, code, busy }) => {
+        await start([
+          dir('dir:d', 'docs'),
+          item('a', 'a.txt', { parentId: 'dir:d' }),
+          item('b', 'b.txt'),
+        ])
+        await read('a', 'docs/a.txt', 'old!')
+        await read('b', 'b.txt', 'old!')
+        write('b.txt', 'saved and never sent')
+        const real = fs[call] as (p: string, o?: unknown) => void
+        const failing = spyOn(fs, call).mockImplementation(((at: string, opts?: unknown) => {
+          if (at === abs(path)) throw Object.assign(new Error('Windows refused'), { code })
+          return real(at, opts)
+        }) as never)
+        const listed: string[] = []
+
+        try {
+          expect(prune(windows.cloud, root, root, null, listed)).toBe('busy')
+        } finally {
+          failing.mockRestore()
+        }
+
+        expect(listed).toEqual(busy.map(abs))
+        expect(readdirSync(root).sort()).toEqual(['b.txt', 'docs'])
+      },
+    )
+
+    it.each<{
+      name: string
+      late: () => void
+      answer: ReturnType<typeof prune>
+      left: string[] | null
+    }>([
+      {
+        name: 'leaves a file made in a folder after the folder was listed',
+        late: () => writeFileSync(abs('docs/late.txt'), 'made after the listing'),
+        answer: 'unsent',
+        left: ['late.txt'],
+      },
+      {
+        name: 'takes a file gone after its folder was listed as removed',
+        late: () => rmSync(abs('docs/a.txt')),
+        answer: 'removed',
+        left: null,
+      },
+    ])('$name', async ({ late, answer, left }) => {
       await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
       const list = fs.readdirSync
       const listing = spyOn(fs, 'readdirSync').mockImplementation(((path: string) => {
         const names = list(path)
-        if (path === abs('docs')) writeFileSync(abs('docs/late.txt'), 'made after the listing')
+        if (path === abs('docs')) late()
         return names
       }) as typeof fs.readdirSync)
 
       try {
-        expect(prune(windows.cloud, root)).toBe(false)
+        expect(prune(windows.cloud, root)).toBe(answer)
       } finally {
         listing.mockRestore()
       }
 
-      expect(readdirSync(abs('docs'))).toEqual(['late.txt'])
+      expect(existsSync(abs('docs')) ? readdirSync(abs('docs')) : null).toEqual(left)
     })
   })
 
@@ -1416,7 +1636,7 @@ describe('the File Explorer folder', () => {
       await start([item('a', 'a.txt')])
       expect(existsSync(join(outside, 'x.txt'))).toBe(true)
 
-      expect(prune(windows.cloud, root)).toBe(false)
+      expect(prune(windows.cloud, root)).toBe('unsent')
       expect(existsSync(join(outside, 'x.txt'))).toBe(true)
     })
   })
