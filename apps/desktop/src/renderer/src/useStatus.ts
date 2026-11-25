@@ -18,9 +18,10 @@ import {
 } from '@siastorage/core/stores'
 import { NO_UPLOADS, summarizeUploads, type Uploads } from '@siastorage/core/lib/uploadActivity'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import useSWR from 'swr'
+import useSWR, { mutate } from 'swr'
 import { sia } from './api'
 import type { DomainState, LocalCache, Materializing, Status } from './model'
+import { pacedRefresh } from './pacedRefresh'
 import { refreshAfterStall, watchRecovery } from './recovery'
 
 type Shell = {
@@ -168,20 +169,87 @@ function useUploads(): { uploads: Uploads; storageFull: boolean } {
 }
 
 /**
+ * The share of the daemon's time each not-uploaded count may take in one
+ * window. The popover and the main window can both show the two counts, and a
+ * hidden window keeps running, so the four readers together take at most a
+ * tenth.
+ */
+const COUNT_SHARE = 0.025
+
+/**
+ * A count over the files on this computer that have not uploaded. It has to
+ * look at every one of them, so during a first upload of a large folder it
+ * costs as much as there are files waiting, and the library changes with
+ * every batch. Its key sits outside the library cache, whose clears would
+ * rerun it once a second whatever it costs, and it reruns on the library's
+ * change signal at the pace `pacedRefresh` sets instead. SWR's own reads on
+ * mount, focus, reconnect and error retry are off, since each would start a
+ * read the pacer does not see, and the pacer makes the first read itself.
+ */
+function usePacedCount<T>(name: string, read: () => Promise<T>): T | undefined {
+  const app = useApp()
+  const key = `status/${name}`
+  const { data } = useSWR(key, read, PACED_READS)
+  useEffect(() => watchCount(app.caches.libraryVersion, key), [app, key])
+  return data
+}
+
+const PACED_READS = {
+  revalidateOnMount: false,
+  revalidateOnFocus: false,
+  revalidateOnReconnect: false,
+  shouldRetryOnError: false,
+}
+
+/**
+ * One pacer per count in this window, however many views read it, since each
+ * pacer's rerun is a separate read on the daemon.
+ */
+const watchedCounts = new Map<string, { stop: () => void; views: number }>()
+
+function watchCount(
+  libraryVersion: { subscribe(listener: () => void): () => void },
+  key: string,
+): () => void {
+  let watched = watchedCounts.get(key)
+  if (!watched) {
+    const paced = pacedRefresh(() => mutate(key), { minGapMs: 1_000, share: COUNT_SHARE })
+    const unsubscribe = libraryVersion.subscribe(paced.trigger)
+    watched = {
+      stop: () => {
+        unsubscribe()
+        paced.stop()
+      },
+      views: 0,
+    }
+    watchedCounts.set(key, watched)
+    paced.trigger()
+  }
+  watched.views += 1
+  const entry = watched
+  return () => {
+    entry.views -= 1
+    if (entry.views > 0) return
+    entry.stop()
+    watchedCounts.delete(key)
+  }
+}
+
+/**
  * Files on this Mac with no copy on the indexer yet, and their size. The
  * uploader's own list drops a file the moment it finishes, so "4 of 5" has to
  * come from the library, which keeps counting the one still to go.
  */
 function useNotUploaded() {
   const app = useApp()
-  return useSWR(app.caches.library.key('notUploaded'), async () => {
+  return usePacedCount('notUploaded', async () => {
     const indexerURL = await app.settings.getIndexerURL()
     return app.files.queryStats({
       order: 'ASC',
       pinned: { indexerURL, isPinned: false },
       fileExistsLocally: true,
     })
-  }).data
+  })
 }
 
 /**
@@ -190,7 +258,7 @@ function useNotUploaded() {
  */
 function useOlderVersionsNotUploaded(currentNotUploaded: number | undefined): number {
   const app = useApp()
-  const { data } = useSWR(app.caches.library.key('notUploadedAllVersions'), async () => {
+  const data = usePacedCount('notUploadedAllVersions', async () => {
     const indexerURL = await app.settings.getIndexerURL()
     return app.files.queryCount({
       order: 'ASC',

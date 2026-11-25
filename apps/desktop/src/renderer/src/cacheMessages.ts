@@ -4,9 +4,9 @@
  *
  * Sync-down clears the library cache once per batch of events it applies, and
  * the daemon forwards every one. Each clear refetches every library hook the
- * window has mounted, and the status view mounts three whole-library queries:
- * the file count, the library size and the files not uploaded. A
- * long sync would rerun all three as fast as batches arrive.
+ * window has mounted, and the status view mounts two whole-library queries,
+ * the file count and the library size. A long sync would rerun both as fast
+ * as batches arrive.
  */
 
 import type { IpcMessage } from '@siastorage/core/app'

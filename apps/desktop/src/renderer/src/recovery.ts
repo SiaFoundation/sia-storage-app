@@ -38,6 +38,7 @@ export function refreshAfterStall(caches: AppCaches): void {
   void caches.sync.invalidateAll()
   void caches.uploads.invalidateAll()
   void caches.library.invalidateAll()
+  caches.libraryVersion.invalidate()
   void caches.directories.invalidateAll()
   void caches.settings.invalidateAll()
   void caches.shareLinks.invalidateAll()
