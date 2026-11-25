@@ -208,6 +208,8 @@ export function buildComment(report: RunReport): string {
   out.push(
     "Base and PR are each side's median over the rounds. Change is the median of the per-round PR/base ratios, so its sign can differ from those two.",
     '',
+    'Every time is taken with the database in memory, and each object row is as large as a real upload stores, about 5 KB, so it fills a page. On a device whose database is not in memory, an operation also waits on a disk read for every page it reads, so one that reads many object rows is slower there than its time here shows.',
+    '',
   )
   if (report.sameCode) {
     out.push('Both sides ran the same core code, so this run is also a calibration sample.', '')
