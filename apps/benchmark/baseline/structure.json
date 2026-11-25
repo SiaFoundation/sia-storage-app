@@ -243,7 +243,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -255,7 +255,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -267,7 +267,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -279,7 +279,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -291,7 +291,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -305,7 +305,7 @@
               "CORRELATED SCALAR SUBQUERY 2",
               "SEARCH o USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 3",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -455,10 +455,10 @@
               "SEARCH f USING INDEX idx_files_older_versions ((updatedAt,id)<(?,?))",
               "CORRELATED SCALAR SUBQUERY 4",
               "SEARCH s USING COVERING INDEX idx_share_link_files_fileId (fileId=?)",
+              "SEARCH o EXISTS USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "SEARCH n EXISTS USING INDEX idx_files_stackId (stackId=?)",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH o2 USING INDEX idx_objects_fileId (fileId=?)",
-              "SEARCH o EXISTS USING INDEX idx_objects_fileId (fileId=?)"
+              "SEARCH o2 USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)"
             ]
           }
         ]
@@ -483,10 +483,10 @@
               "SEARCH f USING INDEX idx_files_older_versions ((updatedAt,id)<(?,?))",
               "CORRELATED SCALAR SUBQUERY 4",
               "SEARCH s USING COVERING INDEX idx_share_link_files_fileId (fileId=?)",
+              "SEARCH o EXISTS USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "SEARCH n EXISTS USING INDEX idx_files_stackId (stackId=?)",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH o2 USING INDEX idx_objects_fileId (fileId=?)",
-              "SEARCH o EXISTS USING INDEX idx_objects_fileId (fileId=?)"
+              "SEARCH o2 USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)"
             ]
           },
           {
@@ -1156,7 +1156,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1168,7 +1168,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1180,7 +1180,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1192,7 +1192,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1204,7 +1204,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 2",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1218,7 +1218,7 @@
               "CORRELATED SCALAR SUBQUERY 2",
               "SEARCH o USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 3",
-              "SEARCH obj USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH obj USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
@@ -1347,7 +1347,7 @@
             "plan": [
               "SCAN f",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH o USING COVERING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH o USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=?)",
               "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
             ]
           },
@@ -1406,7 +1406,7 @@
               "SCAN fsMeta",
               "SEARCH files USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)"
+              "SEARCH s USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)"
             ]
           }
         ]
@@ -1423,7 +1423,7 @@
               "SCAN fsMeta",
               "SEARCH files USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)"
+              "SEARCH s USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)"
             ]
           }
         ]
@@ -1446,8 +1446,8 @@
               "SCAN fsMeta",
               "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
-              "SEARCH o USING INDEX idx_objects_fileId (fileId=?) LEFT-JOIN",
+              "SEARCH s USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
+              "SEARCH o USING INDEX idx_objects_fileId_indexerURL (fileId=?) LEFT-JOIN",
               "USE TEMP B-TREE FOR ORDER BY"
             ]
           }
