@@ -20,6 +20,7 @@ import { SetupChip } from './SetupChip'
 import { ShardField } from './ShardField'
 import { HEADING, LEAD, Shell } from './Shell'
 import { moved, type SlideId, slides } from './slides'
+import { terms } from '../terms'
 
 const LINK =
   'cursor-default border-none bg-transparent p-0 text-[11px] text-secondary underline ' +
@@ -88,7 +89,8 @@ function Stage({ id, finderName }: { id: SlideId; finderName: string }) {
         </div>
       )
     case 'finder':
-      return <FinderMock finderName={finderName} />
+      // Only Finder's window is drawn, so the others show the photos the setup view does.
+      return terms.folderArt ? <FinderMock finderName={finderName} /> : <PhotoPile mode="preview" />
     case 'phone':
       return <PhoneMock />
   }
