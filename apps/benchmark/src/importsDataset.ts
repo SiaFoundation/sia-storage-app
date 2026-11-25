@@ -1,6 +1,7 @@
 import type { DatabaseAdapter } from '@siastorage/core/adapters'
 import * as sql from '@siastorage/core/db/sql'
 import { naturalSortKey } from '@siastorage/core/lib/naturalSortKey'
+import { objectColumns } from './objectRow'
 import type { Row } from './types'
 
 /*
@@ -115,12 +116,10 @@ export async function seedLibraryFiles(db: DatabaseAdapter, count: number): Prom
         fileId: id,
         indexerURL: IMPORTS_INDEXER_URL,
         id: `lobj-${i}`,
-        slabs: '[]',
-        encryptedDataKey: '',
-        encryptedMetadataKey: '',
-        encryptedMetadata: '',
-        dataSignature: '',
-        metadataSignature: '',
+        ...objectColumns(
+          { id, name, size: 2_000_000 + (i % 3_000_000), hash: `lib-hash-${i}`, createdAt },
+          i,
+        ),
         createdAt,
         updatedAt: createdAt,
       })

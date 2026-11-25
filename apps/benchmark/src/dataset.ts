@@ -1,6 +1,7 @@
 import type { DatabaseAdapter } from '@siastorage/core/adapters'
 import * as sql from '@siastorage/core/db/sql'
 import { naturalSortKey } from '@siastorage/core/lib/naturalSortKey'
+import { objectColumns } from './objectRow'
 import type { DatasetConfig, DatasetInfo, Row } from './types'
 
 const TYPES = [
@@ -158,12 +159,10 @@ export async function generateDataset(
             fileId: id,
             indexerURL: INDEXER_URL,
             id: `obj-${fileIndex}`,
-            slabs: '[]',
-            encryptedDataKey: '',
-            encryptedMetadataKey: '',
-            encryptedMetadata: '',
-            dataSignature: '',
-            metadataSignature: '',
+            ...objectColumns(
+              { id, name: groupName, size, hash: `hash-${fileIndex}`, createdAt },
+              fileIndex,
+            ),
             createdAt,
             updatedAt,
           })
