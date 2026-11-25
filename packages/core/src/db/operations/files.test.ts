@@ -688,6 +688,45 @@ describe('queryFiles', () => {
     expect(results.map((r) => r.id)).toEqual(['local'])
   })
 
+  it('pages local copies with no object the same whether there are few local copies or many', async () => {
+    const local = { size: 1, addedAt: 1000, usedAt: 1000 }
+    for (let i = 0; i < 6; i++) {
+      await insertFile(db(), makeFileRecord(`waiting-${i}`, { createdAt: 1000 + i }))
+      await upsertFsMeta(db(), { fileId: `waiting-${i}`, ...local })
+    }
+    await insertFile(db(), makeFileRecord('uploaded', { createdAt: 1002 }))
+    await upsertFsMeta(db(), { fileId: 'uploaded', ...local })
+    await insertObject(db(), makeLocalObject('uploaded'))
+    await insertFile(db(), makeFileRecord('remote', { createdAt: 1003 }))
+    const pages = () =>
+      Promise.all(
+        [undefined, { value: 1002, id: 'waiting-2' }].map(async (after) => {
+          const rows = await queryFiles(db(), {
+            order: 'ASC',
+            limit: 3,
+            after,
+            excludeIds: ['waiting-1'],
+            pinned: { indexerURL: INDEXER_URL, isPinned: false },
+            fileExistsLocally: true,
+          })
+          return rows.map((r) => r.id)
+        }),
+      )
+
+    const fewCopies = await pages()
+    expect(fewCopies).toEqual([
+      ['waiting-0', 'waiting-2', 'waiting-3'],
+      ['waiting-3', 'waiting-4', 'waiting-5'],
+    ])
+
+    // More local copies than a page reads from fs, none of them matching.
+    await db().runAsync(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
+       INSERT INTO fs (fileId, size, addedAt, usedAt) SELECT 'gone-' || i, 1, 1000, 1000 FROM n`,
+    )
+    expect(await pages()).toEqual(fewCopies)
+  })
+
   it('filters by fileExistsLocally=false', async () => {
     await insertFile(db(), makeFileRecord('local'))
     await insertFile(db(), makeFileRecord('remote'))
@@ -839,6 +878,24 @@ describe('queryFileStats', () => {
     const stats = await queryFileStats(db(), { order: 'ASC', limit: 0 })
     expect(stats.count).toBe(2)
     expect(stats.totalBytes).toBe(800)
+  })
+
+  it('counts local copies with no object, summing the file size rather than the copy size', async () => {
+    const local = { size: 1, addedAt: 1000, usedAt: 1000 }
+    await insertFile(db(), makeFileRecord('waiting', { size: 500 }))
+    await upsertFsMeta(db(), { fileId: 'waiting', ...local })
+    await insertFile(db(), makeFileRecord('uploaded', { size: 300 }))
+    await upsertFsMeta(db(), { fileId: 'uploaded', ...local })
+    await insertObject(db(), makeLocalObject('uploaded'))
+    await insertFile(db(), makeFileRecord('trashed', { size: 200, trashedAt: 2000 }))
+    await upsertFsMeta(db(), { fileId: 'trashed', ...local })
+    await insertFile(db(), makeFileRecord('remote', { size: 100 }))
+    const stats = await queryFileStats(db(), {
+      order: 'ASC',
+      pinned: { indexerURL: INDEXER_URL, isPinned: false },
+      fileExistsLocally: true,
+    })
+    expect(stats).toEqual({ count: 1, totalBytes: 500 })
   })
 })
 
