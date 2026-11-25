@@ -41,6 +41,16 @@ export function parseAnchor(anchor: string, epoch: string): ProviderAnchor | nul
   return { feedSeq, id, startSeq }
 }
 
+/**
+ * The life of the library an anchor was minted against, for a shell that
+ * records which library had a file's bytes, to tell when a reset replaced
+ * it. The item format the provider namespace appends to the epoch is left
+ * out, since a new format is the same library.
+ */
+export function anchorLibrary(anchor: string): string {
+  return anchor.split(':')[0].split('.')[0]
+}
+
 export function formatAnchor(epoch: string, cursor: ProviderChangeCursor, startSeq = ''): string {
   const base = `${epoch}:${cursor.feedSeq}:${cursor.id}`
   return startSeq === '' ? base : `${base}:${startSeq}`

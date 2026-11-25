@@ -1,4 +1,4 @@
-import { ANCHOR_START, formatAnchor, parseAnchor } from './providerAnchor'
+import { ANCHOR_START, anchorLibrary, formatAnchor, parseAnchor } from './providerAnchor'
 
 const EPOCH = 'testepoch1'
 
@@ -16,6 +16,8 @@ describe('provider anchors', () => {
   it('another epoch means another library, and the anchor dies with it', () => {
     const anchor = formatAnchor(EPOCH, { feedSeq: 42, id: 'abc' })
     expect(parseAnchor(anchor, 'otherepoch')).toBeNull()
+    expect(anchorLibrary(anchor)).toBe(EPOCH)
+    expect(anchorLibrary(formatAnchor(`${EPOCH}.3`, { feedSeq: 7, id: 'x1' }, '900'))).toBe(EPOCH)
   })
 
   it('unrecognized anchor forms expire rather than parse', () => {

@@ -294,6 +294,12 @@ if (!app.requestSingleInstanceLock()) {
         shellSocket,
         handoffDir,
       }
+      const shell = {
+        shellSocket,
+        runtime: spawn.runtime,
+        domainId: config.domainId,
+        displayName: config.displayName,
+      }
       // A source build and an installed one each pick these for themselves, so
       // a mismatch here is how the extension ends up served by the wrong daemon.
       log.info('app', 'library', { path: dataDir() })
@@ -336,13 +342,8 @@ if (!app.requestSingleInstanceLock()) {
         if (has !== true && !quitting && !openedAtLogin) showMainWindow()
       })
 
-      const mountConfig = {
-        shellSocket,
-        domainId: config.domainId,
-        displayName: config.displayName,
-      }
       try {
-        await platform.start(mountConfig)
+        await platform.start(shell)
         log.info('mount', 'state', { state: platform.status() })
         await recordMount()
       } catch (e) {
@@ -357,7 +358,7 @@ if (!app.requestSingleInstanceLock()) {
       const remount = createRemount(
         () =>
           platform
-            .start(mountConfig, { retryFailed: true })
+            .start(shell, { retryFailed: true })
             .then(() => {
               // `start` reports a register that never took as the error state
               // rather than throwing, and the window shows the folder as not

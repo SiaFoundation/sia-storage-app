@@ -3,6 +3,7 @@ import { CARD, CARDS, shuffledCells } from './cards'
 import { FILES, FOLDERS } from './library'
 import { KEPT, NEEDED, PIECES } from './ShardField'
 import { seededShard } from './shards'
+import { platformTerms } from '../../../shared/platformTerms'
 import { moved, slides } from './slides'
 
 describe('a shard', () => {
@@ -87,11 +88,16 @@ describe('the tour', () => {
     ])
   })
 
-  it("names this build's Finder folder", () => {
-    const finder = tour.find((slide) => slide.id === 'finder')
+  it.each([{ platform: 'darwin', where: 'Finder sidebar' }])(
+    "names this build's folder and where $platform lists it",
+    ({ platform, where }) => {
+      const folder = slides('Sia Storage Dev', platformTerms(platform)).find(
+        (slide) => slide.id === 'finder',
+      )
 
-    expect(finder?.body).toContain('Look for Sia Storage Dev in the Finder sidebar')
-  })
+      expect(folder?.body).toContain(`Look for Sia Storage Dev in the ${where}`)
+    },
+  )
 
   it('stops at its first and last slides', () => {
     expect(moved(0, -1, tour.length)).toBe(0)

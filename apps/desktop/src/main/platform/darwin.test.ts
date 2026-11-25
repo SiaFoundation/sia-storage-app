@@ -47,7 +47,7 @@ mock.module('./agent', () => ({
 
 const { createDarwinIntegration } = await import('./darwin')
 
-const config = { domainId: 'sia-dev', displayName: 'Sia', shellSocket: '' }
+const config = { domainId: 'sia-dev', displayName: 'Sia', shellSocket: '', runtime: '' }
 
 async function mounted() {
   const platform = createDarwinIntegration()

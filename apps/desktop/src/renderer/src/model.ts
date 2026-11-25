@@ -359,7 +359,7 @@ export function activityDetail(s: Status): string | null {
     case 'not-connected':
       return s.connectionError
     case 'mount-error':
-      return 'macOS could not add the folder'
+      return `${terms.system} could not add the folder`
     case 'mount-absent':
       return `The folder is not in ${terms.fileManager}`
     // The library's count, since every save of one document while full is a
@@ -415,7 +415,7 @@ export function activityHelp(s: Status): string {
     case 'mounting':
       return `Adding the Sia Storage folder to ${terms.fileManager}.`
     case 'preparing':
-      return 'macOS is listing your folders, so that they open without a wait.'
+      return terms.preparing
     case 'ok':
       return 'Nothing is waiting to upload or sync.'
   }
@@ -549,7 +549,7 @@ function finderStep(s: Status, finderName: string): SetupStep {
         ...step,
         label: `Adding ${finderName} to ${terms.fileManager}`,
         state: 'failed',
-        detail: 'The folder could not be registered with macOS',
+        detail: `The folder could not be registered with ${terms.system}`,
       }
     default:
       return { ...step, label: `Adding ${finderName} to ${terms.fileManager}`, state: 'active' }
@@ -605,7 +605,7 @@ function foldersStep(s: Status, earlier: SetupStep[], overdue: boolean): SetupSt
   // has not written out is written when it is first opened. So a pass that
   // never starts ends the wait rather than leaving setup spinning on it.
   if (!active && overdue) {
-    return { ...step, label: 'Folders load as you open them', state: 'skipped' }
+    return { ...step, label: terms.foldersLater, state: 'skipped' }
   }
   return {
     ...step,

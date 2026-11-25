@@ -1,0 +1,209 @@
+/*
+ * Taking the File Explorer folder down when the user signs out. Three kinds of file are in the folder
+ * then: the library's, which go, files the daemon was never sent, which stay,
+ * and library files Windows will not delete yet. Windows refuses for as long
+ * as a program has one open, and for reasons that may never end, such as
+ * permissions the user changed. The app can also be killed at any step.
+ *
+ * So the teardown is written down in the folder before anything in it is
+ * deleted, and each step can run again. While the folder is the app's sync
+ * root, which `prune` needs to tell a placeholder from a plain file, `prune`
+ * deletes the library's files, and the record lists each one Windows refused,
+ * with its signature. The sync root is then unregistered. From then on each
+ * listed file is deleted once Windows lets go of it, unless it changed since,
+ * which makes what it holds the user's. The folder is deleted once nothing
+ * else is in it. Otherwise it moves to `<folder> (not uploaded)` beside it, as
+ * macOS moves what it keeps of a removed Finder folder, which frees the name
+ * for the next sign-in. The record goes with it while a listed file is still
+ * there, and later calls go on deleting those files there.
+ *
+ * `serve` and `remove` both go on with a recorded teardown before anything
+ * else, so a folder is never served again once its teardown began. A folder
+ * with no record that is not the app's sync root is the user's own and is
+ * left alone. Asking whether it is the app's sync root runs PowerShell, which
+ * a PC can block. A missing or empty folder has nothing of the library to
+ * delete, so it is settled whatever the answer, which is asked only to
+ * unregister it. The record is in the folder, not the data directory,
+ * since signing out deletes what the data directory holds.
+ */
+import {
+  type Dirent,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, dirname, join, relative } from 'node:path'
+import { logger } from '@siastorage/logger'
+import { signature, TEARDOWN_RECORD } from './folder'
+
+/** The calls on the folder's sync root, which work only on Windows. */
+export interface SyncRoot {
+  registered(): boolean
+  /** Deletes the library's files, as `prune` does, adding each one Windows refused to `busy`. */
+  prune(busy: string[]): void
+  unregister(): void
+}
+
+/** The library files still to delete, by path in the folder, each with its signature when it was listed. */
+type Listed = Record<string, string>
+
+const recordOf = (folder: string) => join(folder, TEARDOWN_RECORD)
+
+function read(folder: string): Listed | null {
+  if (!existsSync(recordOf(folder))) return null
+  try {
+    return JSON.parse(readFileSync(recordOf(folder), 'utf8')) as Listed
+  } catch {
+    // Cut short by a kill as it was written.
+    return {}
+  }
+}
+
+/**
+ * Deletes each listed file Windows now lets go of, then the empty folders
+ * left, and records what is still listed. Answers whether anything is.
+ */
+function clear(folder: string, listed: Listed): boolean {
+  for (const [rel, before] of Object.entries(listed)) {
+    const path = join(folder, rel)
+    try {
+      // A file changed since holds what the program that had it open wrote.
+      if (existsSync(path) && signature(path) === before) rmSync(path)
+      delete listed[rel]
+    } catch {
+      // Still refused, and tried again by the next call.
+    }
+  }
+  removeEmpty(folder)
+  writeFileSync(recordOf(folder), JSON.stringify(listed))
+  return Object.keys(listed).length > 0
+}
+
+/** Deletes the empty folders inside `folder`, deepest first. One Windows refuses, such as a terminal's, stays. */
+function removeEmpty(folder: string): void {
+  let entries: Dirent[]
+  try {
+    entries = readdirSync(folder, { withFileTypes: true })
+  } catch {
+    // One this user cannot list stays, with whatever is in it.
+    return
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const path = join(folder, entry.name)
+    removeEmpty(path)
+    try {
+      rmdirSync(path)
+    } catch {
+      // Not empty, or refused.
+    }
+  }
+}
+
+/**
+ * `signature` of a file to delete later, or nothing where Windows will not
+ * say, as for a file already being deleted. Nothing matches no later
+ * signature, so such a file is kept unless it goes by itself.
+ */
+function signatureOf(path: string): string {
+  try {
+    return signature(path)
+  } catch {
+    return ''
+  }
+}
+
+/** Moves the folder at `root` to the first free name beside it, and answers that path. */
+function setAside(root: string): string {
+  for (let n = 1; ; n++) {
+    const aside = `${root} (not uploaded${n === 1 ? '' : ` ${n}`})`
+    if (existsSync(aside)) continue
+    renameSync(root, aside)
+    return aside
+  }
+}
+
+/** Goes on deleting what earlier teardowns listed in the folders they moved aside. */
+function clearAside(root: string): void {
+  const prefix = `${basename(root)} (not uploaded`
+  for (const name of readdirSync(dirname(root))) {
+    const folder = join(dirname(root), name)
+    const listed = name.startsWith(prefix) ? read(folder) : null
+    if (!listed || clear(folder, listed)) continue
+    rmSync(recordOf(folder))
+    try {
+      rmdirSync(folder)
+    } catch {
+      // Holds files the daemon was never sent.
+    }
+  }
+}
+
+/** Goes on after the sync root is unregistered, as the header says. */
+function finish(root: string, listed: Listed): 'done' | 'pending' {
+  const left = clear(root, listed)
+  if (!left && readdirSync(root).every((name) => name === TEARDOWN_RECORD)) {
+    rmSync(recordOf(root))
+    try {
+      rmdirSync(root)
+    } catch {
+      // A terminal is in it. `serve` takes an empty folder as it is.
+    }
+    return 'done'
+  }
+  let aside: string
+  try {
+    aside = setAside(root)
+  } catch (e) {
+    // A program has a file in it open. The record stays for the next call.
+    logger.error('provider', 'set_aside_failed', { root, error: e as Error })
+    return 'pending'
+  }
+  if (!left) rmSync(recordOf(aside))
+  logger.info('provider', 'set_aside', { root, aside, stillToDelete: Object.keys(listed).length })
+  return 'done'
+}
+
+/**
+ * Takes the folder at `root` down, or with `begin` false only goes on with a
+ * teardown begun earlier. Answers `pending` while the folder is still at its
+ * name, which a later call tries again, and `foreign` for a folder that is
+ * not the app's.
+ */
+export function teardown(
+  root: string,
+  sync: SyncRoot,
+  begin = true,
+): 'done' | 'pending' | 'foreign' {
+  if (existsSync(dirname(root))) clearAside(root)
+  const recorded = existsSync(root) ? read(root) : null
+  if (!begin && !recorded) return 'done'
+  if (!existsSync(root) || readdirSync(root).every((name) => name === TEARDOWN_RECORD)) {
+    try {
+      if (sync.registered()) sync.unregister()
+    } catch (e) {
+      // Left registered over no files, which the next start registers again.
+      logger.error('provider', 'unregister_failed', { root, error: e as Error })
+    }
+    if (recorded) finish(root, recorded)
+    return 'done'
+  }
+  const registered = sync.registered()
+  const listed = recorded ?? (registered ? {} : null)
+  if (!listed) return 'foreign'
+  if (registered) {
+    // Before anything is deleted, so that a kill from here on leaves a
+    // folder `serve` finishes taking down rather than serves.
+    writeFileSync(recordOf(root), JSON.stringify(listed))
+    const busy: string[] = []
+    sync.prune(busy)
+    for (const path of busy) listed[relative(root, path)] = signatureOf(path)
+    writeFileSync(recordOf(root), JSON.stringify(listed))
+    sync.unregister()
+  }
+  return finish(root, listed)
+}

@@ -165,7 +165,7 @@ export function Details({
           {mountable && info ? (
             <Row
               icon={<Folder />}
-              label="Name in the sidebar"
+              label={`Name in the ${terms.folderList}`}
               id="finder-name"
               value={info.finderName}
             />
