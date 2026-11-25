@@ -9,6 +9,20 @@ export type FsMetaRow = {
   usedAt: number
 }
 
+/*
+ * Whether fs holds at most FEW_LOCAL_COPIES rows. A query for files with a
+ * local copy can start from fs, reading every copy, or walk files and check
+ * each row for one, reading the whole library. Starting from fs is the cheap
+ * end while there are few copies, and this caps what reading all of them
+ * costs. Answering reads at most that many index entries.
+ */
+const FEW_LOCAL_COPIES = 10_000
+
+export async function hasFewLocalCopies(db: DatabaseAdapter): Promise<boolean> {
+  const past = await db.getFirstAsync(`SELECT 1 FROM fs LIMIT 1 OFFSET ${FEW_LOCAL_COPIES}`)
+  return past === null
+}
+
 export async function readFsMeta(db: DatabaseAdapter, fileId: string): Promise<FsMetaRow | null> {
   return db.getFirstAsync<FsMetaRow>(
     'SELECT fileId, size, addedAt, usedAt FROM fs WHERE fileId = ?',
