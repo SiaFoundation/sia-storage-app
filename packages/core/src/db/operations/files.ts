@@ -18,7 +18,7 @@ import {
   queryObjectRefsForFile,
   queryObjectsForFile,
 } from './localObjects'
-import { upsertFsMeta } from './fs'
+import { hasFewLocalCopies, upsertFsMeta } from './fs'
 import { getOrCreateTag, insertFileTag } from './tags'
 import { tombstoneFilesAndThumbnails, trashFilesAndThumbnails } from './trash'
 
@@ -469,10 +469,30 @@ export type FileQueryOpts = {
   includeDeleted?: boolean
 }
 
+/*
+ * Rows that need a local copy can be found from either end. Starting from fs
+ * looks each local copy up in files, so it reads as many rows as there are
+ * copies. Starting from files walks the library and checks each row for a copy
+ * and an object, so when few rows match it reads every row of the library.
+ *
+ * A count or sum has no LIMIT to stop at, so it always starts from fs and
+ * reads every local copy once. A page walked in sort order stops at its
+ * LIMIT, which is quick when most local copies are waiting, as during a large
+ * import or on a phone that keeps its library on the device, where starting
+ * from fs would read every copy and sort the matches first. So a page starts
+ * from fs only while there are few local copies. An id list is always read by
+ * its primary key.
+ */
+function startsFromLocalCopies(opts: FileQueryOpts): boolean {
+  return opts.fileExistsLocally === true && opts.ids === undefined
+}
+
 function buildFileRecordsQuery(
   opts: FileQueryOpts,
-  tableAlias: string = 'files',
+  tableAlias: string,
+  fromLocalCopies: boolean,
 ): {
+  from: string
   where: string
   params: (string | number)[]
   orderExpr: string
@@ -519,14 +539,15 @@ function buildFileRecordsQuery(
     params.push(pinned.indexerURL)
   }
 
-  if (fileExistsLocally !== undefined) {
-    if (fileExistsLocally) {
-      whereClauses.push(`EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = ${tableAlias}.id)`)
-    } else {
-      whereClauses.push(
-        `NOT EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = ${tableAlias}.id)`,
-      )
-    }
+  // SQLite runs an EXISTS once for each row of files. CROSS JOIN makes fs the
+  // outer table instead, an order SQLite never changes.
+  const aliasDecl = tableAlias === 'files' ? 'files' : `files ${tableAlias}`
+  const from = fromLocalCopies
+    ? `fs fsMeta CROSS JOIN ${aliasDecl} ON ${tableAlias}.id = fsMeta.fileId`
+    : aliasDecl
+  if (fileExistsLocally !== undefined && !fromLocalCopies) {
+    const exists = `EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = ${tableAlias}.id)`
+    whereClauses.push(fileExistsLocally ? exists : `NOT ${exists}`)
   }
 
   if (ids) {
@@ -542,9 +563,8 @@ function buildFileRecordsQuery(
 
   // Last, because SQLite checks these subquery terms in the order written,
   // and with thumbnails included and old versions excluded this one looks up
-  // each thumbnail's original. The counts of current files waiting to upload
-  // scan every row, and the object and local-copy checks above are single
-  // index lookups that rule out most rows first.
+  // each thumbnail's original. The object and local-copy checks above are
+  // single index lookups that rule out most rows first.
   whereClauses.push(
     buildRecordFilter(tableAlias, {
       includeThumbnails,
@@ -560,6 +580,7 @@ function buildFileRecordsQuery(
   const limitExpr = limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit | 0}` : ''
 
   return {
+    from,
     where,
     params,
     orderExpr,
@@ -568,9 +589,9 @@ function buildFileRecordsQuery(
 }
 
 export async function queryFileCount(db: DatabaseAdapter, opts: FileQueryOpts): Promise<number> {
-  const { where, params } = buildFileRecordsQuery(opts)
+  const { from, where, params } = buildFileRecordsQuery(opts, 'files', startsFromLocalCopies(opts))
   const row = await db.getFirstAsync<{ count: number }>(
-    `SELECT COUNT(*) as count FROM files ${where}`,
+    `SELECT COUNT(*) as count FROM ${from} ${where}`,
     ...params,
   )
   return row?.count ?? 0
@@ -580,16 +601,21 @@ export async function queryFileStats(
   db: DatabaseAdapter,
   opts: FileQueryOpts,
 ): Promise<{ count: number; totalBytes: number }> {
-  const { where, params } = buildFileRecordsQuery(opts)
+  const { from, where, params } = buildFileRecordsQuery(opts, 'files', startsFromLocalCopies(opts))
   const row = await db.getFirstAsync<{ count: number; totalBytes: number }>(
-    `SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as totalBytes FROM files ${where}`,
+    `SELECT COUNT(*) as count, COALESCE(SUM(files.size), 0) as totalBytes FROM ${from} ${where}`,
     ...params,
   )
   return { count: row?.count ?? 0, totalBytes: row?.totalBytes ?? 0 }
 }
 
 export async function queryFiles(db: DatabaseAdapter, opts: FileQueryOpts): Promise<FileRecord[]> {
-  const { where, params, orderExpr, limitExpr } = buildFileRecordsQuery(opts, 'f')
+  const fromLocalCopies = startsFromLocalCopies(opts) && (await hasFewLocalCopies(db))
+  const { from, where, params, orderExpr, limitExpr } = buildFileRecordsQuery(
+    opts,
+    'f',
+    fromLocalCopies,
+  )
 
   const joined = await db.getAllAsync<
     FileRecordRow &
@@ -602,7 +628,7 @@ export async function queryFiles(db: DatabaseAdapter, opts: FileQueryOpts): Prom
     `SELECT ${FILE_ROW_COLUMNS_F},
             o.fileId as fileId, o.indexerURL as indexerURL, o.id as objectId,
             o.createdAt as objectCreatedAt, o.updatedAt as objectUpdatedAt
-     FROM files f
+     FROM ${from}
      LEFT JOIN objects o ON o.fileId = f.id
      ${where}
      ORDER BY ${orderExpr}${limitExpr}`,

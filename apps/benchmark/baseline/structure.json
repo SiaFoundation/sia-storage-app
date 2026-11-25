@@ -1395,12 +1395,12 @@
         "result": "keys: 2",
         "plans": [
           {
-            "sql": "SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as totalBytes FROM files WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = files.id) AND files.kind = 'file' AND files.current = 1 AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
+            "sql": "SELECT COUNT(*) as count, COALESCE(SUM(files.size), 0) as totalBytes FROM fs fsMeta CROSS JOIN files ON files.id = fsMeta.fileId WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND files.kind = 'file' AND files.current = 1 AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
             "plan": [
-              "SCAN files",
+              "SCAN fsMeta",
+              "SEARCH files USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
-              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)"
             ]
           }
         ]
@@ -1412,30 +1412,37 @@
         "result": "count: 350",
         "plans": [
           {
-            "sql": "SELECT COUNT(*) as count FROM files WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = files.id) AND files.kind = 'file' AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
+            "sql": "SELECT COUNT(*) as count FROM fs fsMeta CROSS JOIN files ON files.id = fsMeta.fileId WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND files.kind = 'file' AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
             "plan": [
-              "SCAN files",
+              "SCAN fsMeta",
+              "SEARCH files USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
-              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
-              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)"
             ]
           }
         ]
       },
       "status.uploaderPage": {
-        "reads": 1,
+        "reads": 2,
         "writes": 0,
         "execs": 0,
         "result": "rows: 200",
         "plans": [
           {
-            "sql": "SELECT f.id, f.name, f.size, f.createdAt, f.updatedAt, f.type, f.kind, f.mediaAssetId, f.hash, f.addedAt, f.thumbForId, f.thumbSize, f.trashedAt, f.deletedAt, f.lostReason, o.fileId as fileId, o.indexerURL as indexerURL, o.id as objectId, o.createdAt as objectCreatedAt, o.updatedAt as objectUpdatedAt FROM files f LEFT JOIN objects o ON o.fileId = f.id WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = f.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = f.id) AND f.trashedAt IS NULL AND f.deletedAt IS NULL ORDER BY f.createdAt ASC, f.id ASC LIMIT 200",
+            "sql": "SELECT 1 FROM fs LIMIT 1 OFFSET 10000",
             "plan": [
-              "SCAN f USING INDEX idx_files_createdAt_id",
+              "SCAN fs USING COVERING INDEX idx_fs_usedAt"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.name, f.size, f.createdAt, f.updatedAt, f.type, f.kind, f.mediaAssetId, f.hash, f.addedAt, f.thumbForId, f.thumbSize, f.trashedAt, f.deletedAt, f.lostReason, o.fileId as fileId, o.indexerURL as indexerURL, o.id as objectId, o.createdAt as objectCreatedAt, o.updatedAt as objectUpdatedAt FROM fs fsMeta CROSS JOIN files f ON f.id = fsMeta.fileId LEFT JOIN objects o ON o.fileId = f.id WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = f.id AND s.indexerURL = ?) AND f.trashedAt IS NULL AND f.deletedAt IS NULL ORDER BY f.createdAt ASC, f.id ASC LIMIT 200",
+            "plan": [
+              "SCAN fsMeta",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
               "SEARCH o USING INDEX idx_objects_fileId (fileId=?) LEFT-JOIN",
-              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+              "USE TEMP B-TREE FOR ORDER BY"
             ]
           }
         ]
