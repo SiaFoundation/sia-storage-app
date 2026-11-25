@@ -1385,5 +1385,79 @@
         ]
       }
     }
+  },
+  "status": {
+    "specs": {
+      "status.notUploaded": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "keys: 2",
+        "plans": [
+          {
+            "sql": "SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as totalBytes FROM files WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = files.id) AND files.kind = 'file' AND files.current = 1 AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
+            "plan": [
+              "SCAN files",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+            ]
+          }
+        ]
+      },
+      "status.notUploadedAllVersions": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "count: 350",
+        "plans": [
+          {
+            "sql": "SELECT COUNT(*) as count FROM files WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = files.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = files.id) AND files.kind = 'file' AND files.trashedAt IS NULL AND files.deletedAt IS NULL",
+            "plan": [
+              "SCAN files",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+            ]
+          }
+        ]
+      },
+      "status.uploaderPage": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "rows: 200",
+        "plans": [
+          {
+            "sql": "SELECT f.id, f.name, f.size, f.createdAt, f.updatedAt, f.type, f.kind, f.mediaAssetId, f.hash, f.addedAt, f.thumbForId, f.thumbSize, f.trashedAt, f.deletedAt, f.lostReason, o.fileId as fileId, o.indexerURL as indexerURL, o.id as objectId, o.createdAt as objectCreatedAt, o.updatedAt as objectUpdatedAt FROM files f LEFT JOIN objects o ON o.fileId = f.id WHERE NOT EXISTS (SELECT 1 FROM objects s WHERE s.fileId = f.id AND s.indexerURL = ?) AND EXISTS (SELECT 1 FROM fs fsMeta WHERE fsMeta.fileId = f.id) AND f.trashedAt IS NULL AND f.deletedAt IS NULL ORDER BY f.createdAt ASC, f.id ASC LIMIT 200",
+            "plan": [
+              "SCAN f USING INDEX idx_files_createdAt_id",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH s USING INDEX idx_objects_fileId (fileId=?)",
+              "SEARCH o USING INDEX idx_objects_fileId (fileId=?) LEFT-JOIN",
+              "SEARCH fsMeta EXISTS USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+            ]
+          }
+        ]
+      },
+      "status.thumbnailCandidates": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "rows: 50",
+        "plans": [
+          {
+            "sql": "SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt FROM files f INNER JOIN fs fsm ON fsm.fileId = f.id LEFT JOIN files t ON t.thumbForId = f.id AND t.thumbSize IN (64,512) WHERE f.type IN (?, …) AND f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL GROUP BY f.id HAVING COUNT(DISTINCT t.thumbSize) < 2 ORDER BY f.createdAt DESC, f.id DESC LIMIT ?",
+            "plan": [
+              "SCAN f USING INDEX sqlite_autoindex_files_1",
+              "SEARCH fsm USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
+              "SEARCH t USING COVERING INDEX idx_files_thumbForId_thumbSize (thumbForId=? AND thumbSize=?) LEFT-JOIN",
+              "USE TEMP B-TREE FOR count(DISTINCT)",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          }
+        ]
+      }
+    }
   }
 }

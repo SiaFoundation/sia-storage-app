@@ -10,6 +10,8 @@ import { generateImportsDataset, IMPORTS_PROFILES, seedLibraryFiles } from './im
 import { buildImportQuerySpecs } from './importsQueries'
 import { type InstrumentedDatabase, instrumentDatabase } from './instrument'
 import { buildQuerySpecs, buildWriteQuerySpecs } from './queries'
+import { generateStatusDataset } from './statusDataset'
+import { buildStatusQuerySpecs } from './statusQueries'
 import { benchContentHash, createStubAppService } from './stubApp'
 import type { DatasetInfo, QuerySpec } from './types'
 
@@ -34,7 +36,7 @@ export type Suite = {
   close(): void
 }
 
-export const SUITE_NAMES = ['library', 'imports'] as const
+export const SUITE_NAMES = ['library', 'imports', 'status'] as const
 export type SuiteName = (typeof SUITE_NAMES)[number]
 
 async function openDatabase(prefix: string) {
@@ -99,11 +101,22 @@ async function importsSuite(): Promise<Suite> {
   return { name: 'imports', dataset, db, specs, close }
 }
 
+async function statusSuite(): Promise<Suite> {
+  const { raw, db, close } = await openDatabase('sia-bench-status-')
+  const dataset = await generateStatusDataset(raw)
+  await raw.execAsync('ANALYZE')
+  await raw.execAsync('PRAGMA optimize')
+  const { service: app } = createStubAppService(db)
+  return { name: 'status', dataset, db, specs: buildStatusQuerySpecs(app), close }
+}
+
 export function openSuite(name: SuiteName, options: SuiteOptions): Promise<Suite> {
   switch (name) {
     case 'library':
       return librarySuite(options)
     case 'imports':
       return importsSuite()
+    case 'status':
+      return statusSuite()
   }
 }
