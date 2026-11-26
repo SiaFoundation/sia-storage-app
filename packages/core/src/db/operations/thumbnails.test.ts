@@ -202,6 +202,48 @@ describe('queryThumbnailCandidatePage allowlist', () => {
   })
 })
 
+describe('queryThumbnailCandidatePage from local copies', () => {
+  it('pages local copies missing a thumbnail and skips copies whose file is gone', async () => {
+    for (let i = 0; i < 5; i++) await createTestFile(`photo-${i}`, { createdAt: 1000 + i })
+    await createThumbnail('thumb64', 'photo-3', 64)
+    await createThumbnail('thumb512', 'photo-3', 512)
+    await createThumbnail('only64', 'photo-1', 64)
+    await insertFile(db(), {
+      id: 'remote',
+      name: 'remote.jpg',
+      type: 'image/jpeg',
+      kind: 'file',
+      size: 100,
+      hash: 'sha256:hash-remote',
+      createdAt: 2000,
+      updatedAt: 2000,
+      mediaAssetId: null,
+      addedAt: 2000,
+      trashedAt: null,
+      deletedAt: null,
+    })
+    const pages = async () => {
+      const first = await queryThumbnailCandidatePage(db(), 2, undefined, DEFAULT_ALLOWED)
+      const last = first[first.length - 1]
+      const second = await queryThumbnailCandidatePage(
+        db(),
+        2,
+        { createdAt: last.createdAt, id: last.id },
+        DEFAULT_ALLOWED,
+      )
+      return [first.map((r) => r.id), second.map((r) => r.id)]
+    }
+
+    await db().runAsync(
+      `INSERT INTO fs (fileId, size, addedAt, usedAt) VALUES ('gone', 1, 3000, 3000)`,
+    )
+    expect(await pages()).toEqual([
+      ['photo-4', 'photo-2'],
+      ['photo-1', 'photo-0'],
+    ])
+  })
+})
+
 describe('queryThumbnailScanProgress', () => {
   it('counts only allowed types as originals', async () => {
     await createTestFile('jpeg')

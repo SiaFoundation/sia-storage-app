@@ -361,10 +361,10 @@
         "result": "rows: 50",
         "plans": [
           {
-            "sql": "SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt FROM files f INNER JOIN fs fsm ON fsm.fileId = f.id LEFT JOIN files t ON t.thumbForId = f.id AND t.thumbSize IN (64,512) WHERE f.type IN (?, …) AND f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL GROUP BY f.id HAVING COUNT(DISTINCT t.thumbSize) < 2 ORDER BY f.createdAt DESC, f.id DESC LIMIT ?",
+            "sql": "SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt FROM fs fsm CROSS JOIN files f ON f.id = fsm.fileId LEFT JOIN files t ON t.thumbForId = f.id AND t.thumbSize IN (64,512) WHERE f.type IN (?, …) AND f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL GROUP BY fsm.fileId HAVING COUNT(DISTINCT t.thumbSize) < 2 ORDER BY f.createdAt DESC, f.id DESC LIMIT ?",
             "plan": [
-              "SCAN f USING INDEX sqlite_autoindex_files_1",
-              "SEARCH fsm USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
+              "SCAN fsm USING COVERING INDEX sqlite_autoindex_fs_1",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
               "SEARCH t USING COVERING INDEX idx_files_thumbForId_thumbSize (thumbForId=? AND thumbSize=?) LEFT-JOIN",
               "USE TEMP B-TREE FOR count(DISTINCT)",
               "USE TEMP B-TREE FOR ORDER BY"
@@ -1454,10 +1454,10 @@
         "result": "rows: 50",
         "plans": [
           {
-            "sql": "SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt FROM files f INNER JOIN fs fsm ON fsm.fileId = f.id LEFT JOIN files t ON t.thumbForId = f.id AND t.thumbSize IN (64,512) WHERE f.type IN (?, …) AND f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL GROUP BY f.id HAVING COUNT(DISTINCT t.thumbSize) < 2 ORDER BY f.createdAt DESC, f.id DESC LIMIT ?",
+            "sql": "SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt FROM fs fsm CROSS JOIN files f ON f.id = fsm.fileId LEFT JOIN files t ON t.thumbForId = f.id AND t.thumbSize IN (64,512) WHERE f.type IN (?, …) AND f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL GROUP BY fsm.fileId HAVING COUNT(DISTINCT t.thumbSize) < 2 ORDER BY f.createdAt DESC, f.id DESC LIMIT ?",
             "plan": [
-              "SCAN f USING INDEX sqlite_autoindex_files_1",
-              "SEARCH fsm USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
+              "SCAN fsm USING COVERING INDEX sqlite_autoindex_fs_1",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
               "SEARCH t USING COVERING INDEX idx_files_thumbForId_thumbSize (thumbForId=? AND thumbSize=?) LEFT-JOIN",
               "USE TEMP B-TREE FOR count(DISTINCT)",
               "USE TEMP B-TREE FOR ORDER BY"
