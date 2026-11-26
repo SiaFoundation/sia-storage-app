@@ -160,17 +160,22 @@ export async function queryThumbnailCandidatePage(
   params.push(pageSize)
   const typePlaceholders = allowedTypes.map(() => '?').join(',')
 
+  // Grouping by file id, SQLite would walk files in id order and check each
+  // row for a local copy, reading the whole library to find a few copies.
+  // CROSS JOIN makes fs the outer table, an order SQLite never changes.
+  // Grouping by fsm.fileId follows fs's primary key, the order fs is read in,
+  // so the groups need no temporary b-tree.
   return db.getAllAsync<ThumbnailCandidateRow>(
     `SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt
-     FROM files f
-     INNER JOIN fs fsm ON fsm.fileId = f.id
+     FROM fs fsm
+     CROSS JOIN files f ON f.id = fsm.fileId
      LEFT JOIN files t
        ON t.thumbForId = f.id
       AND t.thumbSize IN (${ThumbSizes.join(',')})
      WHERE f.type IN (${typePlaceholders})
        AND ${buildRecordFilter('f')}
        ${cursorClause}
-     GROUP BY f.id
+     GROUP BY fsm.fileId
      HAVING COUNT(DISTINCT t.thumbSize) < ${ThumbSizes.length}
      ORDER BY f.createdAt DESC, f.id DESC
      LIMIT ?`,
