@@ -2,6 +2,7 @@ import type { DatabaseAdapter } from '../../adapters/db'
 import type { FileRecord, FileRecordRow, ThumbSize } from '../../types/files'
 import { ThumbSizes } from '../../types/files'
 import { transformRow } from './files'
+import { hasFewLocalCopies } from './fs'
 import { buildRecordFilter } from './library'
 import { queryObjectRefsForFile } from './localObjects'
 
@@ -159,11 +160,17 @@ export async function queryThumbnailCandidatePage(
   }
   params.push(pageSize)
   const typePlaceholders = allowedTypes.map(() => '?').join(',')
+  // SQLite walks files in id order to group by it, checking each row for a
+  // local copy, so with few copies it reads the whole library to find them.
+  // CROSS JOIN starts from fs instead, which groups the copies in a temporary
+  // b-tree, so with many copies the walk in id order is kept.
+  const from = (await hasFewLocalCopies(db))
+    ? 'fs fsm CROSS JOIN files f ON f.id = fsm.fileId'
+    : 'files f INNER JOIN fs fsm ON fsm.fileId = f.id'
 
   return db.getAllAsync<ThumbnailCandidateRow>(
     `SELECT f.id, f.hash, f.type, f.mediaAssetId, f.createdAt
-     FROM files f
-     INNER JOIN fs fsm ON fsm.fileId = f.id
+     FROM ${from}
      LEFT JOIN files t
        ON t.thumbForId = f.id
       AND t.thumbSize IN (${ThumbSizes.join(',')})

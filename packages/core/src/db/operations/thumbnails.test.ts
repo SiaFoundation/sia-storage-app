@@ -202,6 +202,53 @@ describe('queryThumbnailCandidatePage allowlist', () => {
   })
 })
 
+describe('queryThumbnailCandidatePage with few or many local copies', () => {
+  it('returns the same page whether there are few local copies or many', async () => {
+    for (let i = 0; i < 5; i++) await createTestFile(`photo-${i}`, { createdAt: 1000 + i })
+    await createThumbnail('thumb64', 'photo-3', 64)
+    await createThumbnail('thumb512', 'photo-3', 512)
+    await createThumbnail('only64', 'photo-1', 64)
+    await insertFile(db(), {
+      id: 'remote',
+      name: 'remote.jpg',
+      type: 'image/jpeg',
+      kind: 'file',
+      size: 100,
+      hash: 'sha256:hash-remote',
+      createdAt: 2000,
+      updatedAt: 2000,
+      mediaAssetId: null,
+      addedAt: 2000,
+      trashedAt: null,
+      deletedAt: null,
+    })
+    const pages = async () => {
+      const first = await queryThumbnailCandidatePage(db(), 2, undefined, DEFAULT_ALLOWED)
+      const last = first[first.length - 1]
+      const second = await queryThumbnailCandidatePage(
+        db(),
+        2,
+        { createdAt: last.createdAt, id: last.id },
+        DEFAULT_ALLOWED,
+      )
+      return [first.map((r) => r.id), second.map((r) => r.id)]
+    }
+
+    const fewCopies = await pages()
+    expect(fewCopies).toEqual([
+      ['photo-4', 'photo-2'],
+      ['photo-1', 'photo-0'],
+    ])
+
+    // More local copies than the page reads from fs, none of them a file.
+    await db().runAsync(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
+       INSERT INTO fs (fileId, size, addedAt, usedAt) SELECT 'gone-' || i, 1, 1000, 1000 FROM n`,
+    )
+    expect(await pages()).toEqual(fewCopies)
+  })
+})
+
 describe('queryThumbnailScanProgress', () => {
   it('counts only allowed types as originals', async () => {
     await createTestFile('jpeg')
