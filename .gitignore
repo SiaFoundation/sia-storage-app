@@ -49,6 +49,8 @@ apps/desktop/env/*.env
 # Claude Code
 # CLAUDE.md, AGENTS.md and REVIEW.md are checked in; personal notes go in CLAUDE.local.md.
 CLAUDE.local.md
+# Local Claude files. The Claude Approvals files in .claude/ are tracked anyway,
+# so add a new one there with `git add -f`.
 .claude/
 .claude
 
