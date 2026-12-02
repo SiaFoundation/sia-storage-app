@@ -7,6 +7,7 @@ import {
 } from '@siastorage/node-adapters'
 import { ensureDaemonRunning } from '../daemon/supervisor'
 import { createDaemonClient } from '../lib/appServiceClient'
+import { daemonConnected } from '../lib/daemonCommand'
 import { c, formatBytes, formatRelativeDate } from '../lib/format'
 
 export async function statusCommand(dataDir: string, _opts?: { size?: boolean }) {
@@ -21,7 +22,8 @@ export async function statusCommand(dataDir: string, _opts?: { size?: boolean })
   if (running && state) {
     const uptime = formatRelativeDate(state.startedAt).replace(' ago', '')
     console.log(`  Status:    ${c.green('running')} (PID ${pid}, uptime ${uptime})`)
-    console.log(`  Connected: ${state.connected ? c.green('yes') : c.red('no')}`)
+    const connected = await daemonConnected(p.sockPath, state, pid)
+    console.log(`  Connected: ${connected ? c.green('yes') : c.red('no')}`)
   } else if (running) {
     console.log(`  Status: ${c.green('running')} (PID ${pid})`)
   } else {

@@ -11,7 +11,7 @@ export async function lsCommand(
   _opts?: { sort?: string; type?: string; tag?: string },
 ) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const indexerURL = await app.settings.getIndexerURL()

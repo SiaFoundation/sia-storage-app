@@ -2,6 +2,7 @@ import {
   authenticateServer,
   clientEndpoint,
   HELLO,
+  IpcTimeoutError,
   newPipeEndpoint,
   pipeFile,
   pipeFileText,
@@ -200,16 +201,26 @@ function readIfExists(path: string): string | null {
 export function connectToIpc(sockPath: string, timeoutMs?: number): Promise<net.Socket> {
   const { address, secret } = clientEndpoint(sockPath, readIfExists)
   return new Promise((resolve, reject) => {
+    // `authenticateServer` does not listen for the socket's close, so a daemon
+    // exiting during the Windows pipe's hello reaches it through this signal.
+    const closed = new AbortController()
     const socket = net.createConnection(address, () => {
       if (!secret) return resolve(socket)
-      authenticateServer(socket, secret, timeoutMs).then(
-        () => resolve(socket),
+      authenticateServer(socket, secret, timeoutMs, closed.signal).then(
+        // `authenticateServer` drops its listener on `closed.signal` when the
+        // reply line arrives, before it checks the proof, so a daemon that
+        // exits during the check leaves a destroyed socket here.
+        () =>
+          socket.destroyed
+            ? reject(new Error('IPC connection closed before it was ready'))
+            : resolve(socket),
         (e: Error) => {
           socket.destroy()
           reject(e)
         },
       )
     })
+    socket.once('close', () => closed.abort())
     socket.on('error', reject)
   })
 }
@@ -230,7 +241,7 @@ export async function sendIpcCommand(
     const timer = setTimeout(
       () => {
         socket.destroy()
-        reject(new Error(`IPC command '${method}' timed out after ${timeout}ms`))
+        reject(new IpcTimeoutError(`IPC command '${method}' timed out after ${timeout}ms`))
       },
       Math.max(0, deadline - Date.now()),
     )
@@ -264,6 +275,13 @@ export async function sendIpcCommand(
     socket.on('error', (err) => {
       clearTimeout(timer)
       reject(err)
+    })
+
+    // A daemon that exits mid-request closes the socket without answering.
+    // Without this the caller waits out the whole timeout, 30s by default.
+    socket.on('close', () => {
+      clearTimeout(timer)
+      reject(new Error(`IPC connection closed before '${method}' was answered`))
     })
 
     socket.write(`${JSON.stringify({ id, method, params })}\n`)

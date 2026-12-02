@@ -6,7 +6,7 @@ import { normalizePath } from '../lib/normalizePath'
 
 export async function mkdirCommand(dataDir: string, name: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const normalized = normalizePath(name)

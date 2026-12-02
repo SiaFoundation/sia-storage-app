@@ -111,7 +111,7 @@ export async function trashCommand(
   refs: string[],
   opts: { empty?: boolean; delete?: boolean },
 ) {
-  const app = createDaemonClient(await ensureDaemon(dataDir))
+  const app = createDaemonClient(await ensureDaemon(dataDir, { waitForSignIn: false }))
 
   const refused = optionsError(refs, opts)
   if (refused) fail(refused)
@@ -157,7 +157,7 @@ export async function trashCommand(
 }
 
 export async function restoreCommand(dataDir: string, refs: string[]) {
-  const app = createDaemonClient(await ensureDaemon(dataDir))
+  const app = createDaemonClient(await ensureDaemon(dataDir, { waitForSignIn: false }))
   const entries = await entriesFor(app, refs)
   // One entry at a time, so the files a folder brought back are told apart
   // from another entry's.

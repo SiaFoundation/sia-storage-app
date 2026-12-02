@@ -1,5 +1,6 @@
 import {
   authenticateServer,
+  IpcTimeoutError,
   clientEndpoint,
   endpointMarker,
   newPipeEndpoint,
@@ -86,7 +87,35 @@ describe('authenticateServer', () => {
 
   test('refuses a server that never answers', async () => {
     const silent: PipeSocket = { on: () => {}, off: () => {}, write: () => {} }
-    await expect(authenticateServer(silent, 'the secret', 50)).rejects.toThrow(/did not answer/)
+    const proving = authenticateServer(silent, 'the secret', 50)
+    await expect(proving).rejects.toThrow(/did not answer/)
+    await expect(proving).rejects.toThrow(IpcTimeoutError)
+  })
+
+  test('fails at once and stops its timer when the socket closes before the answer', async () => {
+    jest.useFakeTimers()
+    try {
+      const silent: PipeSocket = { on: () => {}, off: () => {}, write: () => {} }
+      const closed = new AbortController()
+      const proving = authenticateServer(silent, 'the secret', 60_000, closed.signal)
+      expect(jest.getTimerCount()).toBe(1)
+      closed.abort()
+      await expect(proving).rejects.toThrow(/closed before answering/)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('fails without writing the hello when its signal is already aborted', async () => {
+    const written: string[] = []
+    const socket: PipeSocket = { on: () => {}, off: () => {}, write: (data) => written.push(data) }
+    const closed = new AbortController()
+    closed.abort()
+    await expect(authenticateServer(socket, 'the secret', 60_000, closed.signal)).rejects.toThrow(
+      /closed before answering/,
+    )
+    expect(written).toEqual([])
   })
 
   test('refuses a server that streams more than a reply without a line end', async () => {

@@ -5,7 +5,7 @@ import { c, formatBytes, formatRelativeDate, table } from '../lib/format'
 
 export async function searchCommand(dataDir: string, query: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const allFiles = await app.files.query({

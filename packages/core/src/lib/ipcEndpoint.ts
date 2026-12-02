@@ -70,6 +70,13 @@ export function endpointMarker(sockPath: string, platform: string = currentPlatf
   return platform === 'win32' ? pipeFile(sockPath) : sockPath
 }
 
+/**
+ * A hello or request that got no answer within its timeout. A caller that
+ * gave it all the time it had left can tell from this that asking again
+ * would spend as long again, which a connection that failed does not imply.
+ */
+export class IpcTimeoutError extends Error {}
+
 /** The request a client sends first on a Windows pipe, and the method the daemon answers it on. */
 export const HELLO = 'hello'
 
@@ -97,25 +104,36 @@ export type PipeSocket = {
   off(event: 'data', listener: (chunk: { toString(): string }) => void): unknown
 }
 
+const MAX_HELLO_REPLY = 4096
+
 /**
  * Asks the server on a just-connected Windows pipe to prove it holds the
  * daemon's secret, and resolves once it has. Run before the first request,
  * since the daemon sends nothing until asked, so the first line back is the
- * answer to this.
+ * answer to this. Aborting `signal`, as for a socket that closed, rejects at
+ * once and clears the timer, which would otherwise keep the process alive.
  */
-const MAX_HELLO_REPLY = 4096
-
 export function authenticateServer(
   socket: PipeSocket,
   secret: string,
   timeoutMs = 5_000,
+  signal?: AbortSignal,
 ): Promise<void> {
   const nonce = newNonce()
   return new Promise((resolve, reject) => {
     let buffer = ''
-    const timer = setTimeout(() => {
+    const finish = () => {
       socket.off('data', onData)
-      reject(new Error('The daemon pipe did not answer its hello'))
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      finish()
+      reject(new Error('The daemon pipe closed before answering its hello'))
+    }
+    const timer = setTimeout(() => {
+      finish()
+      reject(new IpcTimeoutError('The daemon pipe did not answer its hello'))
     }, timeoutMs)
     const onData = (chunk: { toString(): string }) => {
       buffer += chunk.toString()
@@ -124,13 +142,11 @@ export function authenticateServer(
         // The daemon's answer is about a hundred bytes. A server that sends
         // more with no line end is dropped before it can fill memory.
         if (buffer.length <= MAX_HELLO_REPLY) return
-        socket.off('data', onData)
-        clearTimeout(timer)
+        finish()
         reject(new Error('The server on the daemon pipe is not the daemon'))
         return
       }
-      socket.off('data', onData)
-      clearTimeout(timer)
+      finish()
       let proof: unknown
       try {
         proof = JSON.parse(buffer.slice(0, newline))?.result?.proof
@@ -141,6 +157,8 @@ export function authenticateServer(
           : reject(new Error('The server on the daemon pipe is not the daemon')),
       )
     }
+    if (signal?.aborted) return onAbort()
+    signal?.addEventListener('abort', onAbort)
     socket.on('data', onData)
     socket.write(`${JSON.stringify({ id: HELLO, method: HELLO, params: { nonce } })}\n`)
   })

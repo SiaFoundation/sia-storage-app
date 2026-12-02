@@ -7,7 +7,7 @@ import { resolveFile } from '../lib/resolveFile'
 
 export async function tagsCommand(dataDir: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const tags = await app.tags.getAll()
@@ -25,7 +25,7 @@ export async function tagsCommand(dataDir: string) {
 
 export async function tagCommand(dataDir: string, file: string, tag: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const record = await resolveFile(app, file)
@@ -39,7 +39,7 @@ export async function tagCommand(dataDir: string, file: string, tag: string) {
 
 export async function untagCommand(dataDir: string, file: string, tag: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const record = await resolveFile(app, file)
