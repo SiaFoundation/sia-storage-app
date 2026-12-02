@@ -1,6 +1,8 @@
 import * as fs from 'fs'
+import * as net from 'net'
 import * as os from 'os'
 import * as path from 'path'
+import { IpcTimeoutError } from '@siastorage/core/lib/ipcEndpoint'
 import { addAppender, removeAppender } from '@siastorage/logger'
 import type { LogEntry } from '@siastorage/logger'
 import { connectToIpc, sendIpcCommand, startIpcServer } from '../src/ipc'
@@ -221,9 +223,25 @@ describe('IPC server and client', () => {
     })
     await waitForServer()
 
-    await expect(sendIpcCommand(sockPath, 'slow', {}, 100)).rejects.toThrow('timed out')
+    const sending = sendIpcCommand(sockPath, 'slow', {}, 100)
+    await expect(sending).rejects.toThrow('timed out')
+    await expect(sending).rejects.toThrow(IpcTimeoutError)
     // Unblock the handler so the server can clean up
     handlerRef.resolve?.()
+  })
+
+  it('client fails at once when the server closes the connection without answering', async () => {
+    const closing = net.createServer((socket) => socket.on('data', () => socket.destroy()))
+    await new Promise<void>((r) => closing.listen(sockPath, r))
+    try {
+      const started = Date.now()
+      await expect(sendIpcCommand(sockPath, 'exiting', {}, 10_000)).rejects.toThrow(
+        "closed before 'exiting' was answered",
+      )
+      expect(Date.now() - started).toBeLessThan(1_000)
+    } finally {
+      await new Promise<void>((r) => closing.close(() => r()))
+    }
   })
 
   it('client gets error if socket does not exist', async () => {

@@ -54,7 +54,7 @@ export async function importCommand(
   }
 
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   let imported = 0
@@ -81,10 +81,15 @@ export async function importCommand(
       }
     }
 
-    const result = (await daemonCommand(p, 'upload', {
-      path: file.absolutePath,
-      directory,
-    })) as { id: string; name: string; size: number; type: string }
+    const result = (await daemonCommand(
+      p,
+      'upload',
+      {
+        path: file.absolutePath,
+        directory,
+      },
+      { waitForSignIn: false },
+    )) as { id: string; name: string; size: number; type: string }
 
     imported++
     importedBytes += result.size

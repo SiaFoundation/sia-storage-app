@@ -116,8 +116,8 @@ function createRealBootstrap(): Bootstrap {
         if (!signal?.aborted) fail('unreachable', `Could not reach ${host}`)
         throw e
       }
-      // Shutdown aborts the signal after the uploader has drained and before
-      // the database closes, and starting the uploader here would race both.
+      // Shutdown aborts the signal before it drains the uploader and closes
+      // the database, and starting the uploader here would race both.
       if (signal?.aborted) return false
       if (!connected) return fail('key-refused', `${host} refused this device's sign-in`)
 

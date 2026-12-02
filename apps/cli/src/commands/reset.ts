@@ -86,7 +86,7 @@ export async function resetCommand(dataDir: string) {
   console.log(c.green('Database reset'))
 
   // Restart daemon — it will re-sync from the indexer
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const pid = readDaemonPid(p.pidPath)
   console.log(c.green(`Daemon started (PID: ${pid}), syncing from indexer...`))
 }

@@ -6,7 +6,7 @@ import { resolveFile } from '../lib/resolveFile'
 
 export async function infoCommand(dataDir: string, file: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const record = await resolveFile(app, file)

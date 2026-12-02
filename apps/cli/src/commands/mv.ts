@@ -7,7 +7,7 @@ import { resolveFile } from '../lib/resolveFile'
 
 export async function mvCommand(dataDir: string, source: string, destination: string) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const src = normalizePath(source)

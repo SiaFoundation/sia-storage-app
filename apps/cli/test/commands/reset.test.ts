@@ -3,6 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { getPaths } from '@siastorage/node-adapters'
 import { resetCommand } from '../../src/commands/reset'
+import { ensureDaemonRunning } from '../../src/daemon/supervisor'
 
 jest.mock('@clack/prompts', () => ({
   confirm: jest.fn(async () => true),
@@ -36,6 +37,12 @@ describe('sia reset', () => {
     expect(fs.existsSync(paths.dbPath)).toBe(false)
     expect(fs.readdirSync(paths.filesDir)).toEqual([])
     expect(fs.readFileSync(paths.secretsPath, 'utf8')).toBe('{"appKey":"secret"}')
+  })
+
+  it('starts the daemon again without waiting for it to sign in', async () => {
+    await resetCommand(paths.dataDir)
+
+    expect(ensureDaemonRunning).toHaveBeenCalledWith(paths, { waitForSignIn: false })
   })
 
   it('deletes nothing while a daemon that will not stop is still running', async () => {
