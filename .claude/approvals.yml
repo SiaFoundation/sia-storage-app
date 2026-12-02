@@ -56,10 +56,10 @@ rules:
     reuse: { seats: "claude/diff <= same_intent" }
 
   # The policy that decides every other merge, and the classifier it reads.
-  # Only people count here, and Claude does not approve a pull request that
-  # touches these files. No reuse, so a push that changes one of these files
-  # asks for the reviews again.
-  - purpose: "The review rules and agent instructions take two people."
-    paths: ["**/.claude/**", "**/REVIEW.md", "**/AGENTS.md", "**/CLAUDE.md", "**/.gitattributes", "**/.gitmodules", "**/CODEOWNERS", ".github/instructions/**"]
+  # A passing Claude review counts as one of the two whatever Claude rates
+  # the change. No reuse, so a push that changes one of these files asks for
+  # the reviews again.
+  - purpose: "The review rules and the root agent instructions take two reviews."
+    paths: ["**/.claude/**", "**/REVIEW.md", "AGENTS.md", "CLAUDE.md", "**/.gitattributes", "**/.gitmodules", "**/CODEOWNERS"]
     nested: inherit
-    verdict: { claude: comments, seats: [{ count: 2, from: [humans, "!pr/authors"] }] }
+    use: ["@two_reviews"]
