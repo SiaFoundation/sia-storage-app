@@ -1,3 +1,12 @@
+## 0.0.9 (2026-12-02)
+
+### Fixes
+
+- `sia daemon start` with no network keeps trying to reach the indexer and connects once it can, instead of staying disconnected until the daemon is restarted. Closes https://github.com/SiaFoundation/sia-storage-app/issues/1128
+- `mv` on a folder no longer brings back an older version of a file in it on this or other devices.
+- On a large library, the background service no longer stops answering while it looks for files to upload, and `sia status` lists pending files without reading the whole library.
+- Older versions of a file move to the Trash a day after a newer version replaces them on the device, once both have uploaded, and are deleted for good 30 days later like anything else in the Trash. A version restored from the Trash comes back as the current version.
+
 ## 0.0.8 (2026-11-20)
 
 ### Features
