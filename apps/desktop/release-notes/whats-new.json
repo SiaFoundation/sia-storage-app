@@ -1,5 +1,35 @@
 [
   {
+    "version": "0.0.3",
+    "released": null,
+    "items": [
+      {
+        "text": "The app now signs in and resumes uploads automatically after startup, reconnecting to the internet, or an unexpected restart.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Status messages are clearer when uploads are paused, so it is easier to understand what is happening and what to check.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Files you save repeatedly now upload far fewer extra versions while still keeping your latest work up to date.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Share links now open the exact version you shared, even if you keep editing the file afterward.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Renaming or moving folders is more reliable, and large libraries no longer make the app appear to stop during long upload runs.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Version history is more reliable across devices, and older replaced versions are cleaned up automatically over time.",
+        "platforms": ["macos"]
+      }
+    ]
+  },
+  {
     "version": "0.0.2",
     "released": "2026-11-20",
     "items": [
