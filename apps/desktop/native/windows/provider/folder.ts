@@ -13,8 +13,11 @@
  *
  * Nothing is kept between runs. A placeholder's identity holds the item id,
  * the content version its bytes belong to and, while that version has not
- * uploaded, what tells its bytes from a save, so `refresh` rebuilds
- * everything from the folder and the daemon's list.
+ * uploaded, what tells its bytes from a save and which library the daemon
+ * had them in, so `refresh` rebuilds everything from the folder and the
+ * daemon's list. Bytes that have not uploaded count as the daemon's only in
+ * the library that had them. A library that replaced it, as any reset does,
+ * never had them, so to it they are a save, which the folder keeps.
  *
  * Not handled yet: what is done to the folder's own files. A file or folder
  * made there, a save, a rename, a move and a delete do not reach the library,
@@ -33,11 +36,12 @@
  * not uploaded, when Windows has no mark of its own left to show it. Nor is
  * one made to any file in the instant between the check for a save and the
  * file's removal when the library drops it.
- * Signing out leaves what `prune` keeps in a plain folder, and the folder is
- * not served again while that folder has anything in it.
+ * Signing out, and a reset of the library, take the folder down as
+ * `teardown.ts` says.
  */
 import {
   existsSync,
+  lstatSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -54,6 +58,7 @@ import {
   type ProviderRangeResult,
   WORKING_SET_ID,
 } from '@siastorage/core/types'
+import { anchorLibrary } from '@siastorage/core/app/providerAnchor'
 import { logger } from '@siastorage/logger'
 import type { MountRequestFrame } from '@siastorage/node-adapters/mountLink'
 import { Callback, type CloudEvent, type CloudFiles, type Placeholder } from './cloudFiles'
@@ -98,19 +103,42 @@ export type FolderOptions = {
 /**
  * What a placeholder's identity holds, a line each: the item id, the content
  * version its bytes belong to, and for a file whose version has not uploaded,
- * its `signature` when the daemon had those bytes. Such a file is made not
- * in sync, the mark Windows also gives one written to since, and the
- * signature is what tells the two apart after a restart.
+ * its `signature` when the daemon had those bytes and the library, by
+ * `anchorLibrary`, that had them. Such a file is made not in sync, the mark
+ * Windows also gives one written to since, and the signature is what tells
+ * the two apart after a restart.
  */
-function parseIdentity(text: string): { id: string; version: string; sent: string } {
-  const [id, version = '', sent = ''] = text.split('\n')
-  return { id, version, sent }
+function parseIdentity(text: string): {
+  id: string
+  version: string
+  sent: string
+  library: string
+} {
+  const [id, version = '', sent = '', library = ''] = text.split('\n')
+  return { id, version, sent, library }
 }
 
-function placeholder(item: ProviderItem, inSync = item.uploaded, sent = ''): Placeholder {
+/**
+ * Whether the file at `path` holds the bytes `library` has of it, as its
+ * identity names them. Out of sync, nothing else does, and with `library`
+ * null, as at sign-out, which acts for no library, no file does.
+ */
+function heldBy(path: string, identity: string, library: string | null): boolean {
+  const named = parseIdentity(identity)
+  return library !== null && named.library === library && signature(path) === named.sent
+}
+
+function placeholder(
+  item: ProviderItem,
+  inSync = item.uploaded,
+  sent = '',
+  library = '',
+): Placeholder {
   const directory = item.kind === 'dir'
   return {
-    identity: [item.id, item.contentVersion, ...(inSync || !sent ? [] : [sent])].join('\n'),
+    identity: [item.id, item.contentVersion, ...(inSync || !sent ? [] : [sent, library])].join(
+      '\n',
+    ),
     size: item.size,
     createdAt: item.createdAt,
     modifiedAt: item.modifiedAt,
@@ -124,7 +152,7 @@ function placeholder(item: ProviderItem, inSync = item.uploaded, sent = ''): Pla
  * A program that saves by replacing the file leaves a new file number, even
  * where it keeps the size and the time.
  */
-function signature(path: string): string {
+export function signature(path: string): string {
   const stat = statSync(path, { bigint: true })
   return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
 }
@@ -153,61 +181,81 @@ class Occupied extends Error {}
 const TURN_EVERY = 200
 
 /**
- * The errors of a delete that leave the file or folder where it is. A program
- * made a file in the folder after it was listed, or holds the path open
- * without sharing its delete.
+ * The record `teardown.ts` keeps in the folder while it takes the folder
+ * down, which `prune` leaves where it is.
  */
-const KEPT = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM'])
+export const TEARDOWN_RECORD = '.sia-storage-teardown'
 
 /**
  * Removes what is left of an item the library no longer shows, `path` in the
- * sync root `root`, all of it by default. Returns false, leaving it, where it
- * holds bytes the daemon was never sent: a file that is no placeholder, a
+ * sync root `root`, all of it by default. Answers `unsent`, leaving it, where
+ * it holds bytes the daemon was never sent: a file that is no placeholder, a
  * placeholder saved to since, or a folder with either in it. A junction or
- * link to outside the root is left too, and so is a file or folder a program
- * holds open, which Windows refuses to delete until the program closes it.
- * With `keepSent` false, a file whose bytes the daemon has and has not
- * uploaded is removed with the item the library dropped. Sign-out keeps it,
+ * link to outside the root is left too. Answers `busy` where Windows refuses
+ * to delete a library file or folder in it, and adds each such file to
+ * `busy`, for the caller to delete later. A file whose bytes have not
+ * uploaded and are held by `library`, which dropped the item, is removed. Any
+ * other library never had them, and sign-out, which passes none, keeps them,
  * since the daemon's copy may not outlive the account.
  */
-export function prune(cloud: CloudFiles, root: string, path = root, keepSent = true): boolean {
+export function prune(
+  cloud: CloudFiles,
+  root: string,
+  path = root,
+  library: string | null = null,
+  busy: string[] = [],
+): 'removed' | 'unsent' | 'busy' {
   const realRoot = realpathSync.native(root)
-  const remove = (path: string): boolean => {
-    if (!within(realRoot, path)) return false
-    if (statSync(path).isDirectory()) {
-      let names: string[]
-      try {
-        names = readdirSync(path)
-      } catch {
-        // A folder this user cannot list is left, with whatever is in it.
-        return false
-      }
-      const emptied = names.map((name) => remove(join(path, name)))
-      if (emptied.includes(false)) return false
+  // Windows answers EBUSY for a file a program has open, and EPERM for one
+  // mapped into memory, one already being deleted and one this user may not
+  // delete or read. None says how long the refusal lasts.
+  const refused = (e: unknown): 'busy' => {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') return 'busy'
+    throw e
+  }
+  const attempt = (remove: () => void): 'removed' | 'unsent' | 'busy' => {
+    try {
+      remove()
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return 'removed'
+      // A file a program made in the folder after it was listed.
+      if (code === 'ENOTEMPTY') return 'unsent'
+      return refused(e)
+    }
+    return 'removed'
+  }
+  const remove = (path: string): 'removed' | 'unsent' | 'busy' => {
+    let names: string[] | null
+    try {
+      // Gone since it was listed, as a lock file is when its program closes.
+      if (!lstatSync(path, { throwIfNoEntry: false })) return 'removed'
+      if (!within(realRoot, path)) return 'unsent'
+      names = statSync(path).isDirectory() ? readdirSync(path) : null
+    } catch (e) {
+      return refused(e)
+    }
+    if (names) {
+      const inside = names
+        .filter((name) => path !== root || name !== TEARDOWN_RECORD)
+        .map((name) => remove(join(path, name)))
+      if (inside.includes('busy')) return 'busy'
+      if (inside.includes('unsent')) return 'unsent'
       // Not removed with what is inside it, which would take a file a program
       // made after the listing above, one this check never saw.
-      try {
-        rmdirSync(path)
-      } catch (e) {
-        if (!KEPT.has((e as NodeJS.ErrnoException).code ?? '')) throw e
-        return false
-      }
-      return true
+      return attempt(() => rmdirSync(path))
     }
     const held = cloud.placeholder(path)
     const saved =
       held !== null &&
       cloud.attributes(path)?.hydrated === true &&
       !held.inSync &&
-      (keepSent || signature(path) !== parseIdentity(held.identity).sent)
-    if (!held || saved) return false
-    try {
-      rmSync(path)
-    } catch (e) {
-      if (!KEPT.has((e as NodeJS.ErrnoException).code ?? '')) throw e
-      return false
-    }
-    return true
+      !heldBy(path, held.identity, library)
+    if (!held || saved) return 'unsent'
+    const left = attempt(() => rmSync(path))
+    if (left === 'busy') busy.push(path)
+    return left
   }
   return remove(path)
 }
@@ -216,6 +264,15 @@ export function prune(cloud: CloudFiles, root: string, path = root, keepSent = t
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions) {
+  /**
+   * The library of the last rebuild, by `anchorLibrary`, which the change
+   * feed's pages come from too. Null before the first and from `detach` to
+   * the next, since the daemon that answers then can hold another library,
+   * as after a reset. Until then the folder applies nothing from a library.
+   */
+  let library: string | null = null
+  /** Counts `detach` calls, so that a rebuild can tell the daemon it listed from changed under it. */
+  let detached = 0
   const byId = new Map<string, Entry>()
   const byRel = new Map<string, Entry>()
   /** Files opened since `touchOpened` last told the daemon. */
@@ -336,8 +393,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     const path = abs(entry.rel)
     const held = cloud.placeholder(path)
     if (cloud.attributes(path)?.hydrated !== true) return false
-    const sent = held?.inSync ? entry.sent : parseIdentity(held?.identity ?? '').sent
-    return signature(path) !== sent
+    if (!held?.inSync) return !heldBy(path, held?.identity ?? '', library)
+    return signature(path) !== entry.sent
   }
 
   /**
@@ -380,7 +437,9 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     const sent = signature(path)
     // Where Windows cannot open the new file for the update, `match` writes
     // it again when the library next names the item, while it has no bytes.
-    if (item.kind !== 'dir' && !item.uploaded) cloud.update(path, placeholder(item, false, sent))
+    if (item.kind !== 'dir' && !item.uploaded) {
+      cloud.update(path, placeholder(item, false, sent, library ?? ''))
+    }
     return sent
   }
 
@@ -486,10 +545,14 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     // Windows frees the bytes of a file in sync, and these can be the only
     // copy on this PC. A save since `unsent` looked has another signature
     // than the one written here, and so still reads as a save.
-    if (held.inSync) cloud.update(path, placeholder(item, false, entry.sent))
-    // The stamp was refused when the placeholder was made. A file with no
-    // bytes cannot hold a save.
-    else if (!parseIdentity(held.identity).sent && !cloud.attributes(path)?.hydrated) {
+    if (held.inSync) cloud.update(path, placeholder(item, false, entry.sent, library ?? ''))
+    // A file with no bytes holds no save, so it takes this library's stamp:
+    // one Windows refused when the placeholder was made, and one written as
+    // the daemon's link closed, which names no library.
+    else if (
+      !cloud.attributes(path)?.hydrated &&
+      parseIdentity(held.identity).library !== library
+    ) {
       entry.sent = stamp(path, item)
     }
   }
@@ -564,7 +627,7 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       })
     // A save made after `unsent` looked and before that mark left the file
     // out of sync, as it already was, and shows only in its signature.
-    if (marked && before.hydrated && signature(path) !== parseIdentity(held.identity).sent) {
+    if (marked && before.hydrated && !heldBy(path, held.identity, library)) {
       cloud.update(path, asItWas)
       return
     }
@@ -600,6 +663,9 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
     const attributes = cloud.attributes(path)
     if (!attributes || entry.directory || entry.dropped || !inside(path)) return
     if (entry.newer) {
+      // A version from a daemon whose link closed waits for the next rebuild,
+      // which lists the current library's, as `library` says.
+      if (library === null) return
       const item = entry.newer
       // Its path can have been taken while it waited, and it then waits with
       // the other items a later page tries again.
@@ -611,7 +677,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       if (left) await retire([left])
     } else if (attributes.pinned && !attributes.hydrated) cloud.hydrate(path)
     // Free up space in Explorer marks the file unpinned and leaves removing
-    // its bytes to the provider.
+    // its bytes to the provider. Windows refuses it for a file out of sync,
+    // which is every one whose bytes have not uploaded.
     else if (attributes.unpinned && attributes.hydrated && cloud.dehydrate(path) === 'done') {
       changed()
     }
@@ -713,6 +780,7 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
 
   /** Rebuilds the entries from the folder's placeholders and the daemon's list. */
   async function refresh(): Promise<string> {
+    const linked = detached
     early.clear()
     await load()
     const items: ProviderItem[] = []
@@ -728,10 +796,14 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       cursor = page.cursor
       anchor = page.anchor
     }
+    // A daemon replaced part way, as by a reset, starts its list again from
+    // the top, and the pages before it are another library's.
+    if (linked !== detached) throw new Error('The daemon changed while the folder was listed')
     // Before the list is applied: an item the library replaced with another
     // of the same name would otherwise find the old placeholder at its path,
     // not be created, and then see the old one removed.
     const listed = new Set(items.map((item) => item.id))
+    library = anchorLibrary(anchor)
     await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
     await applyKeeping(items)
     // A file marked Always keep on this device whose fetch failed, as while
@@ -775,7 +847,7 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
       const path = abs(inside.rel)
       // A folder goes only once no entry is left in it.
       const empty = !inside.directory || !under.has(key(inside.rel))
-      if (!empty || (existsSync(path) && !prune(cloud, root, path, false))) continue
+      if (!empty || (existsSync(path) && prune(cloud, root, path, library) !== 'removed')) continue
       byId.delete(inside.id)
       unplace(inside)
     }
@@ -954,6 +1026,11 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
 
   return {
     refresh: () => inTurn(rebuild),
+    /** The daemon's link closed. The folder acts for no library until the next rebuild. */
+    detach(): void {
+      library = null
+      detached++
+    },
     /** Acts on a path that changed. Settles once a dropped folder it is in has been tried again. */
     examine: (rel: string) => inTurn(() => examine(rel)).then(() => sweep),
     /** Applies one page of the daemon's change feed. */
@@ -963,6 +1040,8 @@ export function createFolder({ root, handoffDir, cloud, daemon }: FolderOptions)
           await rebuild()
           changed()
         }
+        // From a daemon whose link closed. The next rebuild lists it again.
+        if (library === null) return
         const known = new Set(early.keys())
         for (const item of page.items) early.set(item.id, item)
         for (const id of page.deletedIds) early.delete(id)

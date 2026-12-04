@@ -9,7 +9,7 @@
  * are and not what they hold.
  */
 
-import { terms } from '../terms'
+import { terms as here } from '../terms'
 
 export type SlideId = 'encrypt' | 'split' | 'distribute' | 'finder' | 'phone'
 
@@ -21,7 +21,7 @@ export type Slide = {
   caption: string
 }
 
-export function slides(finderName: string): Slide[] {
+export function slides(finderName: string, terms = here): Slide[] {
   const all: Slide[] = [
     {
       id: 'encrypt',
@@ -44,7 +44,7 @@ export function slides(finderName: string): Slide[] {
     {
       id: 'finder',
       title: `Your files live in ${terms.fileManager}`,
-      body: `Look for ${finderName} in the ${terms.fileManager} sidebar. Open, move and rename files there like any others, and anything you add uploads on its own. The app stays in the ${terms.iconArea}.`,
+      body: `Look for ${finderName} in the ${terms.fileManager} ${terms.folderList}. Open, move and rename files there like any others, and anything you add uploads on its own. The app stays in the ${terms.iconArea}.`,
       caption: 'A cloud marks a file that downloads when you open it.',
     },
     {
