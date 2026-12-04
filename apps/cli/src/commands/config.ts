@@ -11,7 +11,7 @@ export async function configCommand(
   value?: string,
 ) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   if (action === 'set' && key && value) {

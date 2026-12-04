@@ -30,6 +30,14 @@ export const SIGN_IN_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_
  */
 export type SignInOutcome = 'connected' | 'retrying' | 'not-connected'
 
+/**
+ * How long `settled` holds after the first attempt starts. The SDK's connect
+ * against an indexer that accepts the connection and never answers can run
+ * longer than any command should wait, and each `sia` command is a new
+ * process, so only a limit kept here bounds the wait across all of them.
+ */
+export const FIRST_ATTEMPT_WAIT_MS = 15_000
+
 export type SignIn = {
   /**
    * Makes one attempt and resolves with how it ended. A call while an attempt
@@ -47,8 +55,14 @@ export type SignIn = {
   /** Attempts now, unless one is running, waiting or has connected. */
   start(): void
   /**
-   * Resolves once no attempt is running, at once if none is. It makes no
-   * attempt of its own, so a retry still waiting does not hold it up.
+   * Resolves once the first attempt has ended, `stop` has been called, or
+   * `FIRST_ATTEMPT_WAIT_MS` has passed since that attempt started, and at once
+   * after any of these or before any attempt. The daemon serves IPC before its
+   * first attempt finishes, and a CLI command waits on this so it does not
+   * reach a daemon with no SDK. Retries and later sign-ins are not waited on,
+   * because an attempt against a network that drops packets runs until the
+   * SDK's request timeout and every command would wait behind it. It makes no
+   * attempt of its own.
    */
   settled(): Promise<void>
   /**
@@ -63,11 +77,17 @@ export function createSignIn(
   opts: {
     delaysMs?: number[]
     connect?: (app: CliApp, signal: AbortSignal) => Promise<boolean>
+    firstAttemptWaitMs?: number
   } = {},
 ): SignIn {
   const delays = opts.delaysMs ?? SIGN_IN_RETRY_DELAYS_MS
   const connect = opts.connect ?? connectSdk
   let running: Promise<SignInOutcome> | null = null
+  // Set while `settled` holds for the first attempt, and never set again.
+  // `releaseWaiters` ends that hold, from the attempt, its limit or `stop`.
+  let firstAttempt: Promise<void> | null = null
+  let releaseWaiters: (() => void) | null = null
+  let attempted = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopping = new AbortController()
   let failures = 0
@@ -99,11 +119,18 @@ export function createSignIn(
             logger.info('daemon', 'signed_in', { retries: failures })
             failures = 0
             if (firstSyncWanted) app.service.sync.setState({ syncGateStatus: 'pending' })
-            // `sia status` prints the state file, which boot wrote before
-            // this attempt finished.
+            // Boot wrote the state file before this attempt finished, and
+            // `sia status` falls back to it when the daemon does not answer.
+            // A write that fails, as on a full disk, must not turn the sign-in
+            // into a rejection, because nothing handles a rejection from a
+            // retry its timer started, and an unhandled one ends the daemon.
             const state = readState(app.paths.statePath)
             if (state && !state.connected) {
-              writeState(app.paths.statePath, { ...state, connected: true })
+              try {
+                writeState(app.paths.statePath, { ...state, connected: true })
+              } catch (e) {
+                logger.warn('daemon', 'state_write_failed', { error: e as Error })
+              }
             }
           }
           // Connected, or decided against: either way the request is settled.
@@ -119,6 +146,27 @@ export function createSignIn(
       .finally(() => {
         running = null
       })
+    if (!attempted) {
+      attempted = true
+      const attempt = running
+      let limit: ReturnType<typeof setTimeout> | undefined
+      firstAttempt = new Promise<void>((release) => {
+        releaseWaiters = release
+        // Unref'd, so the limit never keeps a process alive by itself.
+        limit = setTimeout(release, opts.firstAttemptWaitMs ?? FIRST_ATTEMPT_WAIT_MS)
+        limit.unref?.()
+        // On rejection too, so no waiter is held by an attempt that threw past
+        // its own handlers.
+        attempt.then(
+          () => release(),
+          () => release(),
+        )
+      }).then(() => {
+        clearTimeout(limit)
+        firstAttempt = null
+        releaseWaiters = null
+      })
+    }
     return running
   }
 
@@ -131,10 +179,12 @@ export function createSignIn(
       if (stopping.signal.aborted) stopping = new AbortController()
       if (!timer && !running && !isConnected()) void once()
     },
-    async settled() {
-      await running
+    settled() {
+      return firstAttempt ?? Promise.resolve()
     },
     stop() {
+      // A stopping daemon attaches no SDK, so nothing is gained by holding.
+      releaseWaiters?.()
       stopping.abort()
       if (timer) clearTimeout(timer)
       timer = null

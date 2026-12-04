@@ -6,6 +6,7 @@ import {
   sendIpcCommand,
 } from '@siastorage/node-adapters'
 import { ensureDaemonRunning } from '../daemon/supervisor'
+import { daemonConnected } from '../lib/daemonCommand'
 import { c, formatRelativeDate } from '../lib/format'
 
 export async function daemonCommand(
@@ -101,7 +102,8 @@ export async function daemonCommand(
       console.log(`PID:       ${pid}`)
       if (state) {
         console.log(`Uptime:    ${formatRelativeDate(state.startedAt).replace(' ago', '')}`)
-        console.log(`Connected: ${state.connected ? c.green('yes') : c.red('no')}`)
+        const connected = await daemonConnected(p.sockPath, state, pid)
+        console.log(`Connected: ${connected ? c.green('yes') : c.red('no')}`)
       }
       break
     }

@@ -105,6 +105,9 @@ export async function startServices(dataDir?: string): Promise<DaemonContext> {
   ctx = { app, scheduler, ipcServer, providerServer, lock, signIn }
 
   attachSignalHandlers(shutdown)
+  // No await between `startIpcDispatcher` above and this call. `settled`
+  // returns at once before the first attempt starts, so a request served in
+  // between would skip the wait for it.
   signIn.start()
 
   return { ...ctx, shutdown }

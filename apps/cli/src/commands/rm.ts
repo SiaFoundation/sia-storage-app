@@ -11,7 +11,7 @@ export async function rmCommand(
   opts?: { permanent?: boolean; recursive?: boolean },
 ) {
   const p = getPaths(dataDir)
-  await ensureDaemonRunning(p)
+  await ensureDaemonRunning(p, { waitForSignIn: false })
   const app = createDaemonClient(p.sockPath)
 
   const normalized = normalizePath(target)

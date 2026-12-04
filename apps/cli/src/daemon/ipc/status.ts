@@ -57,9 +57,9 @@ export function registerStatusHandlers(
   })
 
   /**
-   * Waits for the daemon's sign-in attempt in progress. The sockets open before
-   * the daemon signs in, so Finder is served meanwhile, and a CLI command that
-   * started the daemon asks this before a request that needs the indexer.
+   * Waits for the daemon's first sign-in attempt, as `SignIn.settled` says.
+   * The sockets open before the daemon signs in, so Finder is served
+   * meanwhile, and a CLI command that needs the SDK asks this after its ping.
    */
   handlers.set('signInSettled', async () => {
     await signIn.settled()

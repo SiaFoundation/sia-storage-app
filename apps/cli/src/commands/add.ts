@@ -10,10 +10,15 @@ export async function addCommand(dataDir: string, filePath: string, opts?: { dir
   const directory = opts?.dir ? normalizePath(opts.dir) : undefined
 
   try {
-    const result = (await daemonCommand(p, 'upload', {
-      path: absPath,
-      directory,
-    })) as { id: string; name: string }
+    const result = (await daemonCommand(
+      p,
+      'upload',
+      {
+        path: absPath,
+        directory,
+      },
+      { waitForSignIn: false },
+    )) as { id: string; name: string }
 
     console.log(`Added ${c.green(result.name)} (${c.dim(result.id)})`)
   } catch (e) {
