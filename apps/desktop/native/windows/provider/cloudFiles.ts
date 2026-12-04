@@ -10,6 +10,7 @@
  * connects.
  */
 import { cc, dlopen, ptr } from 'bun:ffi'
+import { realpathSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { logger } from '@siastorage/logger'
@@ -20,6 +21,8 @@ export const Callback = {
   opened: 5,
   closed: 6,
   dehydrated: 8,
+  deleted: 10,
+  renamed: 12,
 } as const
 
 /** One callback, as `shim.c` copied it. */
@@ -32,6 +35,12 @@ export type CloudEvent = {
   length: number
   /** The identity the placeholder carries. */
   identity: string
+  /**
+   * Where the placeholder is now, absolute, or for `deleted` where it was.
+   * Empty where Windows gives no path, and for a path over 1,023 characters
+   * from the drive's root.
+   */
+  path: string
 }
 
 export type Placeholder = {
@@ -49,6 +58,8 @@ export type CloudFiles = {
   poll(): CloudEvent | 'dropped' | null
   /** Creates a placeholder with no bytes at `path`. False when the name is taken. */
   create(path: string, placeholder: Placeholder): boolean
+  /** Makes a plain file or folder a placeholder, keeping its bytes on disk. */
+  convert(path: string, identity: string, inSync: boolean): void
   /**
    * Gives a placeholder a new identity and in-sync state. With `dehydrate`
    * it also takes the new size and times and drops the bytes on disk, which
@@ -81,6 +92,12 @@ export type CloudFiles = {
 }
 
 const wide = (s: string) => Buffer.from(`${s}\0`, 'utf16le')
+
+/**
+ * An absolute path for a file call. Without the prefix those calls refuse a
+ * path over 259 characters, and a file there would read as missing.
+ */
+const long = (path: string) => wide(`\\\\?\\${path}`)
 
 /** Windows file time: 100 ns ticks since 1601. */
 const fileTime = (ms: number) => BigInt(Math.round(ms)) * 10000n + 116444736000000000n
@@ -150,6 +167,7 @@ export function connectCloudFiles(root: string): CloudFiles {
     CfConnectSyncRoot: { args: ['ptr', 'ptr', 'ptr', 'u32', 'ptr'], returns: 'i32' },
     CfDisconnectSyncRoot: { args: ['i64'], returns: 'i32' },
     CfCreatePlaceholders: { args: ['ptr', 'ptr', 'u32', 'u32', 'ptr'], returns: 'i32' },
+    CfConvertToPlaceholder: { args: ['i64', 'ptr', 'u32', 'u32', 'ptr', 'ptr'], returns: 'i32' },
     CfUpdatePlaceholder: {
       args: ['i64', 'ptr', 'ptr', 'u32', 'ptr', 'u32', 'u32', 'ptr', 'ptr'],
       returns: 'i32',
@@ -171,8 +189,12 @@ export function connectCloudFiles(root: string): CloudFiles {
   const key = Buffer.alloc(8)
   check('CfConnectSyncRoot', cf.CfConnectSyncRoot(ptr(wide(root)), ptr(table), null, 0, ptr(key)))
   const connectionKey = key.readBigInt64LE(0)
-  // An `Event` of shim.c: 40 bytes of fields, then the identity.
-  const event = Buffer.alloc(40 + IDENTITY_MAX)
+  // A callback's path starts at the root of the volume the folder is really
+  // on, with no drive.
+  const real = realpathSync.native(root)
+  const volume = real.slice(0, real.indexOf('\\'))
+  // An `Event` of shim.c: 40 bytes of fields, the identity, then the path's length and the path.
+  const event = Buffer.alloc(40 + IDENTITY_MAX + 8 + 2 * 1024)
 
   /**
    * Runs `use` with a handle to the file or folder, or returns null when it
@@ -187,7 +209,7 @@ export function connectCloudFiles(root: string): CloudFiles {
    */
   function withHandle<T>(path: string, exclusive: boolean, use: (handle: bigint) => T): T | null {
     const handle = kernel.CreateFileW(
-      ptr(wide(path)),
+      ptr(long(path)),
       // FILE_READ_ATTRIBUTES and WRITE_DAC, and DELETE
       0x80 | 0x40000 | (exclusive ? 0x10000 : 0),
       // FILE_SHARE_READ, WRITE and DELETE
@@ -206,7 +228,7 @@ export function connectCloudFiles(root: string): CloudFiles {
   }
 
   function attributes(path: string): ReturnType<CloudFiles['attributes']> {
-    const bits = kernel.GetFileAttributesW(ptr(wide(path)))
+    const bits = kernel.GetFileAttributesW(ptr(long(path)))
     if (bits === 0xffffffff) return null
     return {
       hydrated: (bits & FILE_ATTRIBUTE.notOnDisk) === 0,
@@ -230,6 +252,7 @@ export function connectCloudFiles(root: string): CloudFiles {
       const result = shim.cf_poll(ptr(event))
       if (result === 0) return null
       if (result < 0) return 'dropped'
+      const pathLength = event.readUInt32LE(296)
       return {
         type: event.readUInt32LE(0),
         transferKey: event.readBigInt64LE(8),
@@ -237,6 +260,10 @@ export function connectCloudFiles(root: string): CloudFiles {
         offset: Number(event.readBigInt64LE(24)),
         length: Number(event.readBigInt64LE(32)),
         identity: event.subarray(40, 40 + event.readUInt32LE(4)).toString(),
+        path:
+          pathLength === 0
+            ? ''
+            : volume + event.subarray(304, 304 + 2 * pathLength).toString('utf16le'),
       }
     },
 
@@ -258,6 +285,16 @@ export function connectCloudFiles(root: string): CloudFiles {
       check('CfCreatePlaceholders', code)
       check('CfCreatePlaceholders for the item', result)
       return true
+    },
+
+    convert(path, identity, inSync) {
+      const id = identityBytes(identity)
+      // CF_CONVERT_FLAG_MARK_IN_SYNC 1
+      const code = withHandle(path, false, (handle) =>
+        cf.CfConvertToPlaceholder(handle, ptr(id), id.length, inSync ? 1 : 0, null, null),
+      )
+      if (code === null) throw new Error('The file is in use')
+      check('CfConvertToPlaceholder', code)
     },
 
     update(path, placeholder, dehydrate = false, verify = false) {
@@ -347,11 +384,11 @@ export function connectCloudFiles(root: string): CloudFiles {
     attributes,
 
     pin(path, pinned) {
-      const attributes = kernel.GetFileAttributesW(ptr(wide(path)))
+      const attributes = kernel.GetFileAttributesW(ptr(long(path)))
       if (attributes === 0xffffffff) return false
       const cleared = attributes & ~(FILE_ATTRIBUTE.pinned | FILE_ATTRIBUTE.unpinned)
       const wanted = cleared | (pinned ? FILE_ATTRIBUTE.pinned : 0)
-      return kernel.SetFileAttributesW(ptr(wide(path)), wanted) !== 0
+      return kernel.SetFileAttributesW(ptr(long(path)), wanted) !== 0
     },
 
     disconnect() {

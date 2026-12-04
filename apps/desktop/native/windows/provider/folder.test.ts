@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -63,6 +64,16 @@ function fakeCloud() {
         unpinned: false,
       })
       return true
+    },
+    convert(path, identity, inSync) {
+      if (of(path)) throw new Error('Already a placeholder')
+      held.set(statSync(path, { bigint: true }).ino, {
+        identity,
+        inSync,
+        hydrated: true,
+        pinned: false,
+        unpinned: false,
+      })
     },
     update(path, placeholder, dehydrate = false, verify = false) {
       const file = of(path)
@@ -166,13 +177,53 @@ describe('the File Explorer folder', () => {
   /** Runs as the daemon answers a `list`, as a daemon replaced mid-rebuild does. */
   let whileListing: (() => void) | undefined
   let calls: unknown[][]
-  /** The bytes the daemon holds for a file, served to a read. */
+  /** The bytes the daemon holds for a file, served to a read and replaced by a save. */
   let stored: Map<string, Buffer>
   let fails: Set<string>
   /** Runs while the daemon is answering a range, before it answers. */
   let whileFetching: (() => Promise<void>) | undefined
+  /** Runs while the daemon is taking a new file, before it answers. */
+  let whileCreating: (() => void) | undefined
+  /** The item the daemon merges a renamed file into, when it does. */
+  let mergedInto: string | undefined
+  /** The version that replaced a file's base, for the daemon to answer a write of the base's bytes as stale. */
+  let staleOver: string | undefined
+  /** The id the daemon gives the next file sent as new, where it is a new version of an item at that name. */
+  let createdAs: string | undefined
+  /** The content version of each file in the library's trash by id, with the files a folder took there. */
+  let inTrash: Map<string, string>
+  /** Each item in the trash as it was when it went, which a restore puts back. */
+  let trashedAs: Map<string, ProviderItem>
+  /** Takes a staged file as the daemon does, leaving nothing in the handoff folder. */
+  const take = (staged: string) => {
+    const bytes = readFileSync(staged)
+    rmSync(staged)
+    return bytes
+  }
+
   const abs = (rel: string) => join(root, rel)
   const called = (method: string) => calls.filter(([m]) => m === method).map(([, ...args]) => args)
+  /**
+   * Each call made to the daemon, in words: `create file dir:d/a.txt`,
+   * `write a over v1` with the version the bytes were edited from,
+   * `rename a to b.txt`, `trash a`. A create or write that carries no
+   * staged file says `without bytes`.
+   */
+  const told = () =>
+    calls.map(([method, ...args]) => {
+      const at = (parent: unknown, name: unknown) => (parent ? `${parent}/${name}` : `${name}`)
+      const bytes = (staged: unknown) => (typeof staged === 'string' ? '' : ' without bytes')
+      switch (method) {
+        case 'create':
+          return `create ${args[2]} ${at(args[0], args[1])}${args[2] === 'dir' ? '' : bytes(args[3])}`
+        case 'write':
+          return `write ${args[0]} over ${args[2]}${bytes(args[1])}`
+        case 'rename':
+          return `rename ${args[0]} to ${at(args[1], args[2])}`
+        default:
+          return [method, ...args].join(' ')
+      }
+    })
   const event = (type: number, id: string, rel: string, over: Partial<CloudEvent> = {}) =>
     folder.handle({
       type,
@@ -181,6 +232,8 @@ describe('the File Explorer folder', () => {
       offset: 0,
       length: 0,
       identity: windows.of(abs(rel))?.identity ?? `${id}\nv1`,
+      // Windows names a placeholder by its real path.
+      path: join(realpathSync.native(root), rel),
       ...over,
     })
 
@@ -188,11 +241,40 @@ describe('the File Explorer folder', () => {
     calls.push([method, ...args])
     if (fails.has(method)) throw new Error(`${method} failed`)
     if (method === 'fetchRange') await whileFetching?.()
+    if (method === 'create') whileCreating?.()
     const answer = (): unknown => {
       switch (method) {
         case 'list':
           whileListing?.()
           return { items: library, anchor: listedFrom }
+        case 'create': {
+          const [parentId, name, kind, staged] = args as [string | null, string, string, string?]
+          const id = createdAs ?? (kind === 'dir' ? `dir:${name}` : `new-${name}`)
+          createdAs = undefined
+          if (staged) stored.set(id, take(staged))
+          return kind === 'dir'
+            ? dir(id, name, { parentId })
+            : item(id, name, { parentId, uploaded: false, contentVersion: 'local-1' })
+        }
+        case 'write': {
+          const [id, staged] = args as [string, string]
+          const bytes = take(staged)
+          // Bytes that are the base version, unedited, after another version replaced it.
+          if (staleOver && bytes.equals(stored.get(id) ?? Buffer.alloc(0))) {
+            return { ...item(id, 'a.txt', { contentVersion: staleOver }), stale: true }
+          }
+          stored.set(id, bytes)
+          return item(id, 'saved', {
+            uploaded: false,
+            contentVersion: `saved-${called('write').length}`,
+          })
+        }
+        case 'rename': {
+          const [id, parentId, name] = args as [string, string | null, string]
+          // The next list has it where it went.
+          library = library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
+          return item(mergedInto ?? id, name, { parentId })
+        }
         case 'fetchRange': {
           const [id, dest, offset, length] = args as [string, string, number, number]
           const bytes = (stored.get(id) ?? Buffer.alloc(0)).subarray(offset, offset + length)
@@ -200,6 +282,29 @@ describe('the File Explorer folder', () => {
           writeFileSync(dest, bytes)
           const size = stored.get(id)?.length ?? 0
           return { offset, bytes: bytes.length, item: item(id, 'served', { size }) }
+        }
+        case 'trash': {
+          const [id] = args as [string]
+          for (const gone of [id, ...library.filter((i) => i.parentId === id).map((i) => i.id)]) {
+            const trashed = library.find((i) => i.id === gone) ?? item(gone, 'a.txt')
+            inTrash.set(gone, trashed.contentVersion)
+            trashedAs.set(gone, trashed)
+          }
+          return undefined
+        }
+        case 'restore': {
+          const [id, version] = args as [string, string]
+          const listed = library.find((i) => i.id === id)
+          // A file with a live version is answered as it is, and nothing comes back.
+          if (!inTrash.has(id)) return listed ?? null
+          if (inTrash.get(id) !== version) return null
+          inTrash.delete(id)
+          // Back where it was deleted from, as the library restores it: at the
+          // path of its folder, which a folder sent as new since has taken.
+          const was = trashedAs.get(id)
+          if (!was) return listed ?? item(id, 'restored', { contentVersion: version })
+          const folder = was.parentId === null ? undefined : trashedAs.get(was.parentId)
+          return { ...was, parentId: folder ? `dir:${folder.name}` : was.parentId }
         }
         default:
           return undefined
@@ -211,9 +316,28 @@ describe('the File Explorer folder', () => {
   /** Starts the folder over the library as listed, as the provider does when it connects. */
   async function start(items: ProviderItem[] = []): Promise<void> {
     library = items
-    folder = createFolder({ root, handoffDir, cloud: windows.cloud, daemon })
+    folder = createFolder({
+      root,
+      handoffDir,
+      cloud: windows.cloud,
+      daemon,
+      renameHoldMs: 5,
+    })
     await folder.refresh()
     calls.length = 0
+  }
+
+  /** Waits for every step queued so far to end. A path with nothing at it is examined last, and changes nothing. */
+  const settled = () => folder.examine('nothing here')
+
+  /**
+   * Waits out the hold on a file's rename, after which the daemon has been
+   * told. The hold's timer is due before this one, so its step is queued by
+   * the time this one's is.
+   */
+  const renamesSent = async () => {
+    await Bun.sleep(10)
+    await settled()
   }
 
   /** Reads a placeholder as a program does: Windows asks for the bytes, and the file is then whole. */
@@ -252,12 +376,14 @@ describe('the File Explorer folder', () => {
   async function whileInUse<T>(
     names: ('renameSync' | 'rmSync')[],
     act: () => Promise<T>,
-    code = 'EBUSY',
+    code: string | ((path: string) => string) = 'EBUSY',
   ): Promise<T> {
     const spies = names.map((name) =>
-      spyOn(fs, name).mockImplementation(() => {
-        throw Object.assign(new Error('The file is in use'), { code })
-      }),
+      spyOn(fs, name).mockImplementation(((path: string) => {
+        throw Object.assign(new Error('The file is in use'), {
+          code: typeof code === 'string' ? code : code(path),
+        })
+      }) as never),
     )
     try {
       return await act()
@@ -320,6 +446,12 @@ describe('the File Explorer folder', () => {
     stored = new Map()
     fails = new Set()
     whileFetching = undefined
+    whileCreating = undefined
+    mergedInto = undefined
+    staleOver = undefined
+    createdAs = undefined
+    inTrash = new Map()
+    trashedAs = new Map()
   })
 
   afterEach(() => rmSync(base, { recursive: true, force: true }))
@@ -369,7 +501,7 @@ describe('the File Explorer folder', () => {
       it.each<{
         name: string
         items: ProviderItem[]
-        act: () => Promise<void>
+        act: () => Promise<unknown>
         shows: Record<string, string>
       }>([
         {
@@ -592,18 +724,6 @@ describe('the File Explorer folder', () => {
       expect(readdirSync(abs('docs'))).toHaveLength(300)
     })
 
-    it('keeps a file a program saved by replacing it, whatever the library does with the item', async () => {
-      await start([item('a', 'a.txt')])
-      await read('a', 'a.txt', 'old!')
-      rmSync(abs('a.txt'))
-      writeFileSync(abs('a.txt'), 'saved by replacing the file')
-
-      await folder.changes(changesOf([item('a', 'a.txt', { contentVersion: 'v2' })]))
-      await folder.changes(changesOf([], ['a']))
-
-      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved by replacing the file')
-    })
-
     it('applies the rest of a page when a dropped folder cannot be removed', async () => {
       await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
       const rmdir = spyOn(fs, 'rmdirSync').mockImplementation(() => {
@@ -617,17 +737,6 @@ describe('the File Explorer folder', () => {
       }
 
       expect(readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'docs'])
-    })
-
-    it('does not move a file through a folder replaced by a link to outside', async () => {
-      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
-      const outside = linkOutside('docs')
-      writeFileSync(join(outside, 'a.txt'), 'not the library')
-
-      await folder.changes(changesOf([dir('dir:d', 'docs'), item('a', 'a.txt')]))
-
-      expect(readFileSync(join(outside, 'a.txt'), 'utf8')).toBe('not the library')
-      expect(readdirSync(root)).toEqual(['docs'])
     })
 
     it("writes a file's signature and its library into its identity when the library next names it, after Windows refused the write as the placeholder was made", async () => {
@@ -742,7 +851,7 @@ describe('the File Explorer folder', () => {
         return folder.refresh()
       }
 
-      it.each<{ name: string; act: () => Promise<unknown>; kept: boolean }>([
+      it.each<{ name: string; act: () => Promise<unknown>; kept: boolean; bytes?: string }>([
         {
           name: 'is removed when the library drops it',
           act: () => folder.changes(changesOf([], ['a'])),
@@ -762,9 +871,10 @@ describe('the File Explorer folder', () => {
           kept: true,
         },
         {
-          name: 'keeps its bytes through every rebuild after a reset',
+          name: 'keeps its bytes through every rebuild after a reset, sent to the new library as a new file',
           act: async () => {
             await reset([])
+            library = [item('new-a.txt', 'a.txt', { uploaded: false, contentVersion: 'local-1' })]
             await folder.refresh()
           },
           kept: true,
@@ -783,6 +893,18 @@ describe('the File Explorer folder', () => {
           kept: true,
         },
         {
+          name: 'keeps a save made while the daemon was away when the daemon that comes back drops it',
+          act: async () => {
+            folder.detach()
+            write('a.txt', 'saved while away')
+            await folder.examine('a.txt')
+            library = []
+            await folder.refresh()
+          },
+          kept: true,
+          bytes: 'saved while away',
+        },
+        {
           name: 'is removed when a rebuild against the same library drops it after a restart',
           act: async () => {
             await start([stale])
@@ -791,13 +913,13 @@ describe('the File Explorer folder', () => {
           },
           kept: false,
         },
-      ])('$name, and is kept at sign-out', async ({ act, kept }) => {
+      ])('$name, and is kept at sign-out', async ({ act, kept, bytes = 'old!' }) => {
         expect(prune(windows.cloud, root)).toBe('unsent')
 
         await act()
 
         expect(windows.of(abs('a.txt'))?.hydrated === true).toBe(kept)
-        if (kept) expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
+        if (kept) expect(readFileSync(abs('a.txt'), 'utf8')).toBe(bytes)
       })
 
       it('applies nothing from a list the daemon was replaced part way through, as by a reset, and lists again', async () => {
@@ -828,24 +950,14 @@ describe('the File Explorer folder', () => {
         expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv2', hydrated: false })
       })
 
-      it('stays out of sync when saved to since', async () => {
+      it('is sent as a save when saved to since', async () => {
         write('a.txt', 'saved here')
-        await start([stale])
+        calls.length = 0
+        await folder.refresh()
 
-        await folder.changes(changesOf([item('a', 'a.txt')]))
-
-        expect(windows.of(abs('a.txt'))?.inSync).toBe(false)
+        expect(called('write').map(([id]) => id)).toEqual(['a'])
         expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved here')
       })
-    })
-
-    it('does not make a placeholder in a folder replaced by a link to outside', async () => {
-      await start([dir('dir:d', 'docs')])
-      const outside = linkOutside('docs')
-
-      await folder.changes(changesOf([item('a', 'a.txt', { parentId: 'dir:d' })]))
-
-      expect(readdirSync(outside)).toEqual([])
     })
 
     it('makes a placeholder for a file listed a page before the folder it is in', async () => {
@@ -1014,7 +1126,7 @@ describe('the File Explorer folder', () => {
       expect(readdirSync(root)).toEqual([])
     })
 
-    describe('a deleted file a program holds open', () => {
+    describe('a deleted file a program holds open, or one Windows will not delete', () => {
       beforeEach(async () => {
         await start([
           item('a', 'a.txt'),
@@ -1022,14 +1134,18 @@ describe('the File Explorer folder', () => {
           item('c', 'c.txt', { parentId: 'dir:d' }),
         ])
         await read('a', 'a.txt', 'old!')
-        await whileInUse(['rmSync'], () =>
-          folder.changes(changesOf([item('b', 'b.txt')], ['a', 'dir:d', 'c'])),
+        await whileInUse(
+          ['rmSync'],
+          () => folder.changes(changesOf([item('b', 'b.txt')], ['a', 'dir:d', 'c'])),
+          (path) => (path === abs('docs/c.txt') ? 'EPERM' : 'EBUSY'),
         )
       })
 
       it('stays, and the rest of the page is applied', () => {
         expect(readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'docs'])
         expect(readdirSync(abs('docs'))).toEqual(['c.txt'])
+        // Sent as new files, they would be back in the library.
+        expect(called('create')).toEqual([])
       })
 
       it('is removed when the program closes it, with the folder it is in', async () => {
@@ -1045,6 +1161,7 @@ describe('the File Explorer folder', () => {
         await event(Callback.closed, 'a', 'a.txt')
 
         expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved after the delete')
+        expect(called('create').map(([, name]) => name)).toEqual(['a.txt'])
       })
 
       it('is removed by the next rebuild', async () => {
@@ -1055,17 +1172,50 @@ describe('the File Explorer folder', () => {
       })
     })
 
-    it('keeps a file saved here and never sent when the library drops it', async () => {
-      await start([item('a', 'a.txt')])
-      await read('a', 'a.txt', 'old!')
-      write('a.txt', 'saved here and never sent')
-      calls.length = 0
+    it.each([
+      {
+        name: 'in a page',
+        drop: () => folder.changes(changesOf([], ['a'])),
+        sends: [],
+        sent: false,
+      },
+      {
+        name: 'in a rebuild',
+        drop: () => {
+          library = []
+          return folder.refresh()
+        },
+        sends: ['list workingset'],
+        sent: false,
+      },
+      {
+        name: 'in a rebuild against a library a reset replaced, once the save was sent and before it uploaded',
+        drop: () => {
+          library = []
+          listedFrom = 'reset-1'
+          return folder.refresh()
+        },
+        sends: ['list workingset'],
+        sent: true,
+      },
+    ])(
+      "sends as a new file one saved here and not uploaded when another device's delete or a reset drops it, and does not take it out of the trash ($name)",
+      async ({ drop, sends, sent }) => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        write('a.txt', 'saved here and never sent')
+        if (sent) await folder.examine('a.txt')
+        // Another device's delete puts the file in the library's trash here too.
+        inTrash.set('a', 'v1')
+        calls.length = 0
 
-      await folder.changes(changesOf([], ['a']))
+        await drop()
 
-      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved here and never sent')
-      expect(calls).toEqual([])
-    })
+        expect(told()).toEqual([...sends, 'create file a.txt'])
+        expect(stored.get('new-a.txt')?.toString()).toBe('saved here and never sent')
+        expect(windows.of(abs('a.txt'))?.identity).toStartWith('new-a.txt\nlocal-1\n')
+      },
+    )
   })
 
   describe('reading a file', () => {
@@ -1118,8 +1268,9 @@ describe('the File Explorer folder', () => {
     it("does not write a version's bytes into a placeholder another version took meanwhile", async () => {
       await start([item('a', 'a.txt')])
       stored.set('a', Buffer.from('old!'))
-      whileFetching = () =>
-        folder.changes(changesOf([item('a', 'a.txt', { contentVersion: 'v2', size: 7 })]))
+      whileFetching = async () => {
+        await folder.changes(changesOf([item('a', 'a.txt', { contentVersion: 'v2', size: 7 })]))
+      }
 
       await event(Callback.fetch, 'a', 'a.txt', { length: 4 })
 
@@ -1274,12 +1425,6 @@ describe('the File Explorer folder', () => {
         bytes: 'saved meanwhile',
       },
       {
-        name: 'leaves a file saved here with its bytes',
-        arrange: () => write('a.txt', 'edited here'),
-        takes: 'kept',
-        bytes: 'edited here',
-      },
-      {
         name: 'fetches a pinned file again after giving it the new version',
         arrange: () => void windows.cloud.pin(abs('a.txt'), true),
         takes: 'newer',
@@ -1325,6 +1470,1020 @@ describe('the File Explorer folder', () => {
         expect(windows.hydrations).toEqual(fetched ? [abs('a.txt')] : [])
       },
     )
+    it.each([
+      { name: 'written in place', save: () => write('a.txt', 'saved here') },
+      {
+        name: 'made by replacing the file',
+        save: () => {
+          rmSync(abs('a.txt'))
+          writeFileSync(abs('a.txt'), 'saved here')
+        },
+      },
+    ])(
+      "sends a save made here before another device's version replaces the file, and keeps its bytes ($name)",
+      async ({ save }) => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        save()
+        calls.length = 0
+
+        await folder.changes(changesOf([newer]))
+
+        expect(called('write')).toHaveLength(1)
+        expect(stored.get('a')?.toString()).toBe('saved here')
+        expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved here')
+        expect(windows.of(abs('a.txt'))?.identity).toStartWith('a\nsaved-1\n')
+      },
+    )
+  })
+
+  describe('what is done in the folder', () => {
+    /** A placeholder's identity followed by the signature of the bytes the daemon was sent. */
+    const signed = (identity: string) => expect.stringMatching(new RegExp(`^${identity}\n.+`))
+
+    /*
+     * Steps a program, Windows and the watch take in the folder, for a table
+     * row to list in order. Paths are under the folder.
+     */
+    type Step = () => unknown
+    const mv =
+      (from: string, to: string): Step =>
+      () =>
+        renameSync(abs(from), abs(to))
+    const rm =
+      (rel: string): Step =>
+      () =>
+        rmSync(abs(rel), { recursive: true })
+    const mkdir =
+      (rel: string): Step =>
+      () =>
+        mkdirSync(abs(rel), { recursive: true })
+    /** A program makes a file that is not a placeholder. */
+    const put =
+      (rel: string, text = 'made here'): Step =>
+      () =>
+        writeFileSync(abs(rel), text)
+    /** A program saves to a placeholder, which Windows marks out of sync. */
+    const save =
+      (rel: string, text: string): Step =>
+      () =>
+        write(rel, text)
+    const renamed =
+      (id: string, rel: string): Step =>
+      () =>
+        event(Callback.renamed, id, rel)
+    const deleted =
+      (id: string, rel: string): Step =>
+      () =>
+        event(Callback.deleted, id, rel, {
+          identity: id.startsWith('dir:') ? `${id}\n${id}` : `${id}\nv1`,
+        })
+    const closed =
+      (id: string, rel: string): Step =>
+      () =>
+        event(Callback.closed, id, rel)
+    const rename = (id: string, from: string, to: string) => [mv(from, to), renamed(id, to)]
+    const remove = (id: string, rel: string) => [rm(rel), deleted(id, rel)]
+    /** To the Recycle Bin, which Windows calls back about as a delete. */
+    const recycle = (id: string, rel: string) => [mv(rel, '../recycled'), deleted(id, rel)]
+    const examine =
+      (rel: string): Step =>
+      () =>
+        folder.examine(rel)
+    /** Back from the Recycle Bin, and the watch examines it. */
+    const putBack = (rel: string) => [mv('../recycled', rel), examine(rel)]
+    /** The holds on renames and deletes end, and what they held is sent. */
+    const holdsEnd: Step = () => renamesSent()
+    /** The library's trash is emptied, and what it held is in the library no longer. */
+    const emptyTrash: Step = () => {
+      library = library.filter((i) => !inTrash.has(i.id))
+      inTrash.clear()
+    }
+    const page =
+      (items: ProviderItem[], deletedIds?: string[]): Step =>
+      () =>
+        folder.changes(changesOf(items, deletedIds))
+    const rebuild: Step = () => folder.refresh()
+    const run = async (...steps: (Step | Step[])[]) => {
+      for (const step of steps.flat()) await step()
+    }
+
+    /** Runs `act` while Windows has no attributes for any path, as for one it cannot name. */
+    async function unnamed(act: () => Promise<unknown>): Promise<void> {
+      const attributes = spyOn(windows.cloud, 'attributes').mockImplementation(() => null)
+      try {
+        await act()
+      } finally {
+        attributes.mockRestore()
+      }
+    }
+
+    /**
+     * What a program and Windows do in the folder, and every call the daemon
+     * gets for it. The folder starts over `items`, or one file `a.txt`, with
+     * `held` read first so its bytes are on the PC: `a.txt` when `true`.
+     */
+    type Case = {
+      name: string
+      items?: ProviderItem[]
+      held?: true | [id: string, rel: string]
+      steps: (Step | Step[])[]
+      /** Every call made to the daemon once the folder has started and `held` is read, in order, as `told` words them. */
+      sends: string[]
+      /** Every entry in the folder at the end, by path. */
+      shows?: Record<string, string>
+      /** The bytes the daemon holds at the end, by item id. */
+      holds?: Record<string, string>
+    }
+
+    async function play({ items = [item('a', 'a.txt')], held, steps, sends, shows, holds }: Case) {
+      await start(items)
+      if (held) {
+        const [id, rel] = held === true ? ['a', 'a.txt'] : held
+        await read(id, rel, 'old!')
+      }
+      calls.length = 0
+
+      await run(...steps)
+
+      expect(told()).toEqual(sends)
+      if (shows) expect(shown()).toEqual(shows)
+      for (const [id, bytes] of Object.entries(holds ?? {})) {
+        expect(stored.get(id)?.toString()).toBe(bytes)
+      }
+    }
+
+    it('sends a new file to the daemon and makes it a placeholder, out of sync until it uploads', async () => {
+      await start()
+      writeFileSync(abs('new.txt'), 'made here')
+
+      await folder.examine('new.txt')
+
+      expect(called('create')).toEqual([[null, 'new.txt', 'file', expect.any(String)]])
+      expect(stored.get('new-new.txt')?.toString()).toBe('made here')
+      expect(windows.of(abs('new.txt'))).toEqual({
+        // The third line is the file's signature when its bytes were sent.
+        identity: expect.stringMatching(/^new-new\.txt\nlocal-1\n.+/),
+        inSync: false,
+        hydrated: true,
+        pinned: false,
+        unpinned: false,
+      })
+    })
+
+    it('sends a save as a new version once, and the placeholder takes the version', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved over')
+
+      await event(Callback.closed, 'a', 'a.txt')
+      await folder.examine('a.txt')
+
+      expect(called('write')).toEqual([['a', expect.any(String), expect.any(String)]])
+      expect(stored.get('a')?.toString()).toBe('saved over')
+      expect(windows.of(abs('a.txt'))).toMatchObject({
+        identity: expect.stringMatching(/^a\nsaved-1\n/),
+        inSync: false,
+      })
+    })
+
+    describe('which new files and folders are sent', () => {
+      it.each<Case>([
+        {
+          name: 'sends a new folder before the file in it, and everything in a folder moved in',
+          items: [],
+          steps: [mkdir('docs/deep'), put('docs/deep/a.txt'), examine('docs')],
+          sends: ['create dir docs', 'create dir dir:docs/deep', 'create file dir:deep/a.txt'],
+        },
+        {
+          name: 'sends a file examined before the new folder holding it once',
+          items: [],
+          steps: [mkdir('docs'), put('docs/a.txt'), examine(join('docs', 'a.txt'))],
+          sends: ['create dir docs', 'create file dir:docs/a.txt'],
+        },
+        {
+          name: 'sends a folder made here once when a file is moved into it a moment later',
+          steps: [mkdir('docs'), rename('a', 'a.txt', 'docs/a.txt'), examine('docs'), holdsEnd],
+          sends: ['create dir docs', 'rename a to dir:docs/a.txt'],
+        },
+        {
+          name: 'makes a folder the library dropped a library folder again for a file made in it',
+          items: [dir('dir:d', 'docs')],
+          steps: [put('docs/mine.txt'), page([], ['dir:d']), examine(join('docs', 'mine.txt'))],
+          sends: ['create dir docs', 'create file dir:docs/mine.txt'],
+          shows: { docs: 'dir:docs\ndir:docs', 'docs/mine.txt': signed('new-mine.txt\nlocal-1') },
+        },
+        {
+          name: "leaves a program's lock and temporary files of any case alone, and the files Explorer keeps for itself, and sends a folder named like a temporary file",
+          items: [],
+          steps: [
+            ...['~$report.docx', 'report.tmp', 'REPORT.TMP', 'movie.mp4.crdownload'].map((n) =>
+              put(n),
+            ),
+            ...['movie.mp4.part', 'desktop.ini', 'Thumbs.db'].map((n) => put(n)),
+            mkdir('build.tmp'),
+            examine('build.tmp'),
+            examine('REPORT.TMP'),
+            () => folder.scan(),
+          ],
+          sends: ['create dir build.tmp'],
+        },
+        {
+          name: 'removes a library item named like a temporary file when the library drops it',
+          items: [item('t', 'notes.tmp')],
+          steps: [page([], ['t'])],
+          sends: [],
+          shows: {},
+        },
+        {
+          name: 'sends a write made to a new file while the daemon was taking it as a save',
+          items: [],
+          steps: [
+            put('new.txt'),
+            () =>
+              (whileCreating = () => writeFileSync(abs('new.txt'), 'written to since, and longer')),
+            examine('new.txt'),
+            () => expect(windows.of(abs('new.txt'))?.inSync).toBe(false),
+            examine('new.txt'),
+          ],
+          sends: ['create file new.txt', 'write new-new.txt over local-1'],
+          holds: { 'new-new.txt': 'written to since, and longer' },
+        },
+      ])('$name', play)
+
+      /**
+       * Sends a folder docs made here with a.txt and b.txt in it, running
+       * `meanwhile` as the daemon takes each create. The folder is the first.
+       */
+      async function sendNewDocs(meanwhile: () => void): Promise<void> {
+        await start()
+        mkdirSync(abs('docs'))
+        writeFileSync(abs('docs/a.txt'), 'a')
+        writeFileSync(abs('docs/b.txt'), 'b')
+        whileCreating = meanwhile
+        await folder.examine('docs')
+        whileCreating = undefined
+      }
+
+      it('sends the files of a new folder that was renamed while they were being sent', async () => {
+        await sendNewDocs(() => {
+          // Renamed as the daemon takes the first file.
+          if (called('create').length === 2) renameSync(abs('docs'), abs('papers'))
+        })
+
+        await event(Callback.renamed, 'dir:docs', 'papers')
+        await renamesSent()
+
+        expect(windows.of(abs('papers/a.txt'))?.identity).toStartWith('new-a.txt\n')
+        expect(windows.of(abs('papers/b.txt'))?.identity).toStartWith('new-b.txt\n')
+      })
+
+      it('sends the rest of a folder moved in when the daemon refuses one file in it', async () => {
+        await sendNewDocs(() => {
+          // Refuses the first file.
+          if (called('create').length === 2) throw new Error('The daemon refused the file')
+        })
+
+        expect(called('create')).toHaveLength(3)
+        expect(stored.size).toBe(1)
+      })
+    })
+
+    it.each([
+      {
+        name: 'leaves no copy in the handoff folder when the daemon does not take a save, and sends it at the next change',
+        method: 'write',
+        id: 'a',
+        arrange: async () => {
+          await start([item('a', 'a.txt')])
+          await read('a', 'a.txt', 'old!')
+          write('a.txt', 'saved over')
+        },
+        rel: 'a.txt',
+        bytes: 'saved over',
+      },
+      {
+        name: 'leaves no copy in the handoff folder when the daemon does not take a new file, and sends it at the next change',
+        method: 'create',
+        id: 'new-new.txt',
+        arrange: async () => {
+          await start()
+          writeFileSync(abs('new.txt'), 'made here')
+        },
+        rel: 'new.txt',
+        bytes: 'made here',
+      },
+    ])('$name', async ({ method, id, arrange, rel, bytes }) => {
+      await arrange()
+      const placeholder = windows.of(abs(rel))?.identity
+      fails.add(method)
+
+      await expect(folder.examine(rel)).rejects.toThrow(`${method} failed`)
+      expect(readdirSync(handoffDir)).toEqual([])
+      expect(windows.of(abs(rel))?.identity).toBe(placeholder)
+
+      fails.clear()
+      await folder.examine(rel)
+      expect(stored.get(id)?.toString()).toBe(bytes)
+    })
+
+    describe('a save a program makes by replacing the file', () => {
+      it.each<Case>([
+        {
+          name: 'sends a file a program wrote in place of the old one as a save of the same file',
+          held: true,
+          steps: [rm('a.txt'), put('a.txt'), deleted('a', 'a.txt')],
+          sends: ['write a over v1'],
+          shows: { 'a.txt': signed('a\nsaved-1') },
+        },
+        {
+          name: 'sends a file swapped in for one renamed to a backup as a save of the same file',
+          held: true,
+          steps: [
+            mv('a.txt', 'a.bak'),
+            put('a.txt', 'swapped in'),
+            renamed('a', 'a.bak'),
+            remove('a', 'a.bak'),
+          ],
+          sends: ['write a over v1'],
+          holds: { a: 'swapped in' },
+        },
+        {
+          name: 'sends a file swapped in after the rename to a backup was called back as a save of the same file',
+          held: true,
+          steps: [
+            rename('a', 'a.txt', 'a.bak'),
+            put('a.txt', 'swapped in'),
+            examine('a.txt'),
+            // As the program does once the new file is in place.
+            rm('a.bak'),
+            holdsEnd,
+          ],
+          sends: ['write a over v1'],
+          shows: { 'a.txt': signed('a\nsaved-1') },
+          holds: { a: 'swapped in' },
+        },
+        {
+          name: 'sends a swapped-in file as a save even when the backup was deleted first',
+          held: true,
+          steps: [
+            rename('a', 'a.txt', 'a.bak'),
+            remove('a', 'a.bak'),
+            put('a.txt', 'swapped in'),
+            examine('a.txt'),
+            holdsEnd,
+            save('a.txt', 'saved again'),
+            closed('a', 'a.txt'),
+          ],
+          sends: ['write a over v1', 'write a over saved-1'],
+          holds: { a: 'saved again' },
+        },
+        {
+          name: 'sends a file moved in after the original was deleted as a save of the same file',
+          held: true,
+          steps: [remove('a', 'a.txt'), put('a.txt'), examine('a.txt'), holdsEnd],
+          sends: ['write a over v1'],
+        },
+        {
+          name: 'sends a file put in place of a deleted one as a save when the hold ends before the watch looks at it',
+          held: true,
+          steps: [remove('a', 'a.txt'), put('a.txt'), holdsEnd],
+          sends: ['write a over v1'],
+        },
+        {
+          name: 'sends a swap save of a file renamed a moment before as a save of that file',
+          items: [item('a', 'x.txt')],
+          held: ['a', 'x.txt'],
+          steps: [
+            rename('a', 'x.txt', 'doc.txt'),
+            // The program swaps a new file in, and deletes its backup before the watch looks.
+            rename('a', 'doc.txt', 'doc.bak'),
+            remove('a', 'doc.bak'),
+            put('doc.txt', 'swapped in'),
+            examine('doc.txt'),
+            holdsEnd,
+          ],
+          sends: ['write a over v1', 'rename a to doc.txt'],
+          holds: { a: 'swapped in' },
+        },
+        {
+          name: 'sends a backup still there after a swap save as a new file',
+          held: true,
+          steps: [
+            rename('a', 'a.txt', 'a.txt~'),
+            put('a.txt', 'swapped in'),
+            examine('a.txt'),
+            holdsEnd,
+          ],
+          sends: ['write a over v1', 'create file a.txt~'],
+          holds: { 'new-a.txt~': 'old!', a: 'swapped in' },
+        },
+      ])('$name', play)
+    })
+
+    it.each<{ name: string; steps: (Step | Step[])[]; open?: boolean }>([
+      {
+        name: 'takes the current version when a file swapped in holds the replaced version, unedited',
+        steps: [rename('a', 'a.txt', 'a.bak'), put('a.txt', 'old!'), examine('a.txt')],
+      },
+      {
+        name: 'takes the current version when the bytes it sends are the version another device replaced',
+        steps: [
+          async () => expect(await folder.answer('resend', ['a'])).toEqual({ a: 'asked' }),
+          settled,
+        ],
+      },
+      {
+        name: "takes the current version when a program wrote the replaced version's bytes into the file again",
+        steps: [save('a.txt', 'old!'), examine('a.txt')],
+      },
+      {
+        name: "keeps the replaced version's bytes out of sync, as the daemon's in this library, while a program holds the file open",
+        steps: [save('a.txt', 'old!'), () => void windows.open.add(abs('a.txt')), examine('a.txt')],
+        open: true,
+      },
+    ])('$name', async ({ name, steps, open }) => {
+      await play({
+        name,
+        held: true,
+        steps: [() => (staleOver = 'v2'), ...steps],
+        sends: open ? ['write a over v1'] : ['write a over v1', 'mountChanged'],
+      })
+
+      const file = windows.of(abs('a.txt'))
+      if (!open) expect(file).toMatchObject({ identity: 'a\nv2', hydrated: false })
+      else {
+        expect(file).toMatchObject({ inSync: false, hydrated: true })
+        expect(file?.identity.split('\n')).toEqual(['a', 'v1', expect.any(String), 'anchor-1'])
+      }
+    })
+
+    it('sends nothing while the daemon is away, and the next rebuild sends the save', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      staleOver = 'v2'
+      folder.detach()
+
+      write('a.txt', 'old!')
+      await folder.examine('a.txt')
+      expect(called('write')).toEqual([])
+      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
+
+      await folder.refresh()
+      expect(called('write')).toHaveLength(1)
+    })
+
+    describe('renames, sent in the order they were made', () => {
+      it.each<Case>([
+        {
+          name: 'sends nothing for its own move of a file for the library, so a second move made within the hold stays',
+          steps: [
+            () => folder.changes(changesOf([item('a', 'b.txt')])),
+            renamed('a', 'b.txt'),
+            () => folder.changes(changesOf([item('a', 'c.txt')])),
+            holdsEnd,
+          ],
+          sends: [],
+          shows: { 'c.txt': 'a\nv1' },
+        },
+        {
+          name: 'tells the daemon of a rename to a name that starts with two dots',
+          steps: [rename('a', 'a.txt', '..report.txt'), holdsEnd],
+          sends: ['rename a to ..report.txt'],
+        },
+        {
+          name: 'tells the daemon of each name of a file renamed twice within the hold, in order',
+          steps: [rename('a', 'a.txt', 'b.txt'), rename('a', 'b.txt', 'c.txt'), holdsEnd],
+          sends: ['rename a to b.txt', 'rename a to c.txt'],
+        },
+        {
+          name: 'tells the daemon of two files trading names through a third in the order it happened',
+          items: [item('x', 'a.txt'), item('y', 'b.txt')],
+          steps: [
+            rename('x', 'a.txt', 't.txt'),
+            rename('y', 'b.txt', 'a.txt'),
+            rename('x', 't.txt', 'b.txt'),
+            holdsEnd,
+          ],
+          sends: ['rename x to t.txt', 'rename y to a.txt', 'rename x to b.txt'],
+        },
+        {
+          name: 'keeps a rename made here when the library names the file again before it is sent',
+          steps: [rename('a', 'a.txt', 'b.txt'), page([item('a', 'a.txt')]), holdsEnd],
+          sends: ['rename a to b.txt'],
+          shows: { 'b.txt': 'a\nv1' },
+        },
+        {
+          name: 'sends a rename and a new file when a file with no bytes is renamed and a new one takes its name',
+          steps: [rename('a', 'a.txt', 'b.txt'), put('a.txt'), examine('a.txt'), holdsEnd],
+          sends: ['rename a to b.txt', 'create file a.txt'],
+          shows: { 'b.txt': 'a\nv1', 'a.txt': signed('new-a.txt\nlocal-1') },
+        },
+        {
+          name: 'sends a rename and a new file when the callback for a renamed file with no bytes comes after the new file',
+          steps: [
+            mv('a.txt', 'b.txt'),
+            put('a.txt'),
+            renamed('a', 'b.txt'),
+            examine('a.txt'),
+            holdsEnd,
+          ],
+          sends: ['rename a to b.txt', 'create file a.txt'],
+        },
+        {
+          name: 'sends a new file only after the renames of the files that had its name before it',
+          items: [item('x', 'log.1'), item('y', 'log')],
+          steps: [
+            rename('x', 'log.1', 'log.2'),
+            rename('y', 'log', 'log.1'),
+            put('log'),
+            examine('log'),
+          ],
+          sends: ['rename x to log.2', 'rename y to log.1', 'create file log'],
+        },
+        {
+          name: 'tells the daemon of a folder renamed after a file was moved into it, the file first',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt')],
+          steps: [rename('a', 'a.txt', 'docs/a.txt'), rename('dir:d', 'docs', 'papers')],
+          sends: ['rename a to dir:d/a.txt', 'rename dir:d to papers'],
+        },
+        {
+          name: 'tells the daemon of a folder renamed when a new folder already has its old name',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+          steps: [mv('docs', 'papers'), mkdir('docs'), renamed('dir:d', 'papers')],
+          sends: ['rename dir:d to papers'],
+        },
+        {
+          name: 'follows a renamed folder, so a file in it is still found',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+          held: ['a', 'docs/a.txt'],
+          steps: [
+            rename('dir:d', 'docs', 'papers'),
+            save('papers/a.txt', 'saved after the rename'),
+            examine(join('papers', 'a.txt')),
+          ],
+          sends: ['rename dir:d to papers', 'write a over v1'],
+          holds: { a: 'saved after the rename' },
+        },
+        {
+          name: 'tells the daemon of a file moved out of a folder before that folder is deleted',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+          steps: [rename('a', 'docs/a.txt', 'a.txt'), remove('dir:d', 'docs'), holdsEnd],
+          sends: ['rename a to a.txt', 'trash dir:d'],
+        },
+        {
+          name: 'trashes a file moved into a folder that is then deleted',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt')],
+          // Windows calls back once, for the folder. The daemon trashes the file with it.
+          steps: [rename('a', 'a.txt', 'docs/a.txt'), recycle('dir:d', 'docs'), holdsEnd],
+          sends: ['rename a to dir:d/a.txt', 'trash dir:d'],
+        },
+        {
+          name: 'sends a rename and does not take a folder made at the old path for a save',
+          steps: [
+            rename('a', 'a.txt', 'c.txt'),
+            mkdir('a.txt'),
+            () => fails.add('create'),
+            holdsEnd,
+          ],
+          sends: ['rename a to c.txt'],
+        },
+        {
+          name: 'sends a rename whose callback comes after a folder took the old name',
+          held: true,
+          steps: [mv('a.txt', 'b.txt'), mkdir('a.txt'), renamed('a', 'b.txt'), holdsEnd],
+          sends: ['rename a to b.txt'],
+        },
+        {
+          name: 'does not take another item moved to the old path of a renamed file for a save of it',
+          items: [item('a', 'a.txt'), item('b', 'b.txt')],
+          held: ['b', 'b.txt'],
+          steps: [mv('a.txt', 'c.txt'), mv('b.txt', 'a.txt'), renamed('a', 'c.txt'), holdsEnd],
+          sends: ['rename a to c.txt'],
+          shows: { 'c.txt': 'a\nv1', 'a.txt': 'b\nv1' },
+        },
+        {
+          name: 'leaves a renamed file alone when its new path is examined before its callback',
+          held: true,
+          steps: [mv('a.txt', 'b.txt'), examine('b.txt')],
+          sends: [],
+          shows: { 'b.txt': 'a\nv1' },
+        },
+        {
+          name: 'does not trash a renamed file whose close is handled after the rename happened',
+          steps: [mv('a.txt', 'b.txt'), closed('a', 'a.txt'), renamed('a', 'b.txt'), holdsEnd],
+          sends: ['rename a to b.txt'],
+        },
+        {
+          name: 'keeps the entry at the file when the daemon refuses a rename, so a save there is still sent',
+          held: true,
+          steps: [
+            () => fails.add('rename'),
+            rename('a', 'a.txt', 'b.txt'),
+            holdsEnd,
+            save('b.txt', 'saved after the rename'),
+            examine('b.txt'),
+          ],
+          sends: ['rename a to b.txt', 'write a over v1'],
+        },
+        {
+          name: 'takes the id the daemon answers a rename with, when it merges the file into another',
+          held: true,
+          steps: [
+            () => (mergedInto = 'merged'),
+            rename('a', 'a.txt', 'b.txt'),
+            holdsEnd,
+            save('b.txt', 'saved after the merge'),
+            examine('b.txt'),
+          ],
+          sends: ['rename a to b.txt', 'write merged over v1'],
+          shows: { 'b.txt': signed('merged\nsaved-1') },
+        },
+        {
+          name: 'sends a rename still on hold before the folder is rebuilt, so the rebuild keeps it',
+          steps: [rename('a', 'a.txt', 'b.txt'), rebuild, holdsEnd],
+          sends: ['rename a to b.txt', 'list workingset'],
+          shows: { 'b.txt': 'a\nv1' },
+        },
+        {
+          name: 'removes a folder the library drops after a file was moved over another file in it',
+          items: [
+            dir('dir:d', 'docs'),
+            item('b', 'b.txt', { parentId: 'dir:d' }),
+            item('a', 'b.txt'),
+          ],
+          steps: [
+            () => (mergedInto = 'b'),
+            rename('a', 'b.txt', 'docs/b.txt'),
+            holdsEnd,
+            page([], ['dir:d', 'b']),
+          ],
+          sends: ['rename a to dir:d/b.txt'],
+          shows: {},
+        },
+        {
+          name: 'tells the daemon of a rename when the folder is reached through a link',
+          steps: [
+            async () => {
+              const linked = join(base, 'linked')
+              symlinkSync(root, linked)
+              folder = createFolder({
+                root: linked,
+                handoffDir,
+                cloud: windows.cloud,
+                daemon,
+                renameHoldMs: 5,
+              })
+              await folder.refresh()
+              calls.length = 0
+            },
+            rename('a', 'a.txt', 'b.txt'),
+            holdsEnd,
+          ],
+          sends: ['rename a to b.txt'],
+        },
+      ])('$name', play)
+    })
+
+    describe('when a file is trashed, and when it is not', () => {
+      it.each<Case>([
+        {
+          name: 'trashes a deleted file, and a deleted folder and each file in it, which Windows deletes first',
+          items: [
+            dir('dir:d', 'docs'),
+            item('a', 'a.txt', { parentId: 'dir:d' }),
+            item('b', 'b.txt'),
+          ],
+          steps: [
+            remove('b', 'b.txt'),
+            rm('docs'),
+            deleted('a', join('docs', 'a.txt')),
+            deleted('dir:d', 'docs'),
+          ],
+          // A folder's trash goes once the files' that were queued before it have.
+          sends: ['trash b', 'trash a', 'trash dir:d'],
+        },
+        {
+          name: 'trashes a file renamed and then deleted when nothing takes its place',
+          steps: [rename('a', 'a.txt', 'b.txt'), remove('a', 'b.txt'), holdsEnd],
+          sends: ['trash a'],
+        },
+        {
+          name: 'trashes a file Windows calls back about as moved out of the folder',
+          steps: [
+            mv('a.txt', '../a.txt'),
+            () => event(Callback.renamed, 'a', 'a.txt', { path: join(base, 'a.txt') }),
+            holdsEnd,
+          ],
+          sends: ['trash a'],
+        },
+        {
+          name: 'trashes a file the watch finds gone from the folder',
+          steps: [mv('a.txt', '../a.txt'), examine('a.txt'), holdsEnd],
+          sends: ['trash a'],
+        },
+        {
+          name: 'trashes a file whose delete is still on hold when the folder is rebuilt',
+          steps: [remove('a', 'a.txt'), () => (library = []), rebuild],
+          sends: ['trash a', 'list workingset'],
+          shows: {},
+        },
+        {
+          name: 'trashes a new file deleted while the daemon was taking it, and the library does not bring it back',
+          items: [],
+          steps: [
+            put('new.txt'),
+            () => (whileCreating = () => rmSync(abs('new.txt'))),
+            examine('new.txt'),
+            page([item('new-new.txt', 'new.txt', { uploaded: false })]),
+            holdsEnd,
+          ],
+          sends: ['create file new.txt', 'trash new-new.txt'],
+          shows: {},
+        },
+        {
+          name: 'brings a file back at the next page when the daemon refuses its delete, by a rebuild to the library',
+          steps: [
+            () => fails.add('trash'),
+            remove('a', 'a.txt'),
+            holdsEnd,
+            page([item('a', 'a.txt')]),
+          ],
+          sends: ['trash a', 'list workingset', 'mountChanged'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'neither sends a new file nor trashes a file at a path Windows cannot name',
+          steps: [
+            put('new.txt'),
+            () =>
+              unnamed(async () => {
+                await folder.examine('new.txt')
+                await folder.examine('a.txt')
+                await renamesSent()
+              }),
+          ],
+          sends: [],
+        },
+        {
+          name: 'does not trash a file found gone that a rebuild finds renamed',
+          steps: [mv('a.txt', 'b.txt'), examine('a.txt'), rebuild, holdsEnd],
+          sends: ['list workingset'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'does not trash a file renamed while callbacks were lost',
+          steps: [
+            mv('a.txt', 'b.txt'),
+            // As the provider's loop does: the callbacks it took, then the paths that changed.
+            () => Promise.all([folder.handle('dropped'), folder.examine('a.txt')]),
+          ],
+          sends: ['list workingset', 'mountChanged'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: "gives a file back the library's name when its rename's callback carries no path",
+          steps: [
+            mv('a.txt', 'b.txt'),
+            () => event(Callback.renamed, 'a', 'b.txt', { path: '' }),
+            examine('a.txt'),
+          ],
+          sends: ['list workingset', 'mountChanged'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+      ])('$name', play)
+    })
+
+    describe('a delete undone, or a file put back from the Recycle Bin', () => {
+      it.each<Case>([
+        {
+          name: 'keeps a file with no bytes whose delete is undone before the daemon was told',
+          steps: [recycle('a', 'a.txt'), putBack('a.txt'), holdsEnd],
+          sends: [],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'keeps a file whose delete is undone before the daemon was told',
+          held: true,
+          steps: [
+            recycle('a', 'a.txt'),
+            putBack('a.txt'),
+            holdsEnd,
+            save('a.txt', 'saved after the undo'),
+            examine('a.txt'),
+          ],
+          sends: ['write a over v1'],
+          holds: { a: 'saved after the undo' },
+        },
+        {
+          name: 'tells the daemon the last name of a file renamed twice and deleted, when the delete is undone',
+          held: true,
+          steps: [
+            rename('a', 'a.txt', 'b.txt'),
+            rename('a', 'b.txt', 'c.txt'),
+            recycle('a', 'c.txt'),
+            putBack('c.txt'),
+            holdsEnd,
+          ],
+          sends: ['rename a to b.txt', 'rename a to c.txt'],
+        },
+        {
+          name: 'takes a file put back with its bytes after its delete was sent out of the trash',
+          held: true,
+          steps: [
+            recycle('a', 'a.txt'),
+            holdsEnd,
+            putBack('a.txt'),
+            () => expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!'),
+          ],
+          sends: ['trash a', 'restore a v1'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'takes a file put back with no bytes after its delete was sent out of the trash',
+          steps: [recycle('a', 'a.txt'), holdsEnd, putBack('a.txt')],
+          sends: ['trash a', 'restore a v1'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'keeps a file put back after another device took it out of the trash',
+          steps: [recycle('a', 'a.txt'), holdsEnd, () => inTrash.delete('a'), putBack('a.txt')],
+          sends: ['trash a', 'restore a v1'],
+          shows: { 'a.txt': 'a\nv1' },
+        },
+        {
+          name: 'sends a file put back with its bytes as a new file once the trash was emptied',
+          held: true,
+          steps: [
+            recycle('a', 'a.txt'),
+            holdsEnd,
+            emptyTrash,
+            putBack('a.txt'),
+            () => expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!'),
+          ],
+          sends: ['trash a', 'restore a v1', 'create file a.txt'],
+          shows: { 'a.txt': signed('new-a.txt\nlocal-1') },
+        },
+        {
+          name: 'sends the move of a file put back into another folder than the one it was deleted from',
+          items: [dir('dir:d', 'docs'), item('a', 'a.txt')],
+          steps: [
+            recycle('a', 'a.txt'),
+            holdsEnd,
+            mv('../recycled', 'docs/a.txt'),
+            examine('docs/a.txt'),
+          ],
+          sends: ['trash a', 'restore a v1', 'rename a to dir:d/a.txt'],
+          shows: { docs: 'dir:d\ndir:d', 'docs/a.txt': 'a\nv1' },
+        },
+        {
+          name: "takes another device's version that became current while the file was deleted, when it is put back",
+          steps: [
+            recycle('a', 'a.txt'),
+            holdsEnd,
+            () => void trashedAs.set('a', item('a', 'a.txt', { contentVersion: 'v2' })),
+            putBack('a.txt'),
+          ],
+          sends: ['trash a', 'restore a v1'],
+          shows: { 'a.txt': 'a\nv2' },
+        },
+        {
+          name: 'sends what is queued before taking a file out of the trash, so a name the queue frees is free for it',
+          items: [item('a', 'a.txt'), item('b', 'b.txt')],
+          steps: [recycle('a', 'a.txt'), holdsEnd, rename('b', 'b.txt', 'c.txt'), putBack('a.txt')],
+          sends: ['trash a', 'rename b to c.txt', 'restore a v1'],
+        },
+        {
+          name: 'removes a file put back with no bytes once the trash was emptied',
+          steps: [recycle('a', 'a.txt'), holdsEnd, emptyTrash, putBack('a.txt')],
+          sends: ['trash a', 'restore a v1'],
+          shows: {},
+        },
+      ])('$name', play)
+
+      it('sends a folder put back after its delete was sent as a new folder, and takes its files out of the trash', async () => {
+        await start([
+          dir('dir:d', 'docs'),
+          item('a', 'a.txt', { parentId: 'dir:d' }),
+          item('b', 'b.txt', { parentId: 'dir:d' }),
+        ])
+        await read('b', 'docs/b.txt', 'old!')
+        await run(recycle('dir:d', 'docs'))
+        calls.length = 0
+
+        await run(putBack('docs'))
+
+        // The files in the folder are examined in the order the folder lists them.
+        expect(told().sort()).toEqual(['create dir docs', 'restore a v1', 'restore b v1'])
+        expect(shown()).toEqual({
+          docs: 'dir:docs\ndir:docs',
+          'docs/a.txt': 'a\nv1',
+          'docs/b.txt': 'b\nv1',
+        })
+        expect(readFileSync(abs('docs/b.txt'), 'utf8')).toBe('old!')
+      })
+    })
+
+    it('does not copy a file whose bytes left the PC before its turn to be sent', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      calls.length = 0
+
+      // The save waits its turn behind a page of changes, and the file is
+      // dehydrated before it runs.
+      const page = Promise.withResolvers<void>()
+      const applied = folder.changes(async () => {
+        await page.promise
+        return changesOf([])
+      })
+      expect(await folder.answer('resend', ['a'])).toEqual({ a: 'asked' })
+      windows.of(abs('a.txt'))!.hydrated = false
+      page.resolve()
+      await applied
+      await settled()
+
+      expect(called('write')).toEqual([])
+    })
+
+    it('removes a save the daemon has when the library drops the item before it uploads', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved over')
+      await folder.examine('a.txt')
+      calls.length = 0
+
+      await folder.changes(changesOf([], ['a']))
+
+      expect(called('create')).toEqual([])
+      expect(existsSync(abs('a.txt'))).toBe(false)
+    })
+
+    it('reads a page of changes only once a save made before it has been answered', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved here')
+
+      const saved = folder.examine('a.txt')
+      // The library as the daemon has it when it is asked.
+      await folder.changes(async () =>
+        changesOf([
+          item('a', 'a.txt', {
+            contentVersion: called('write').length === 0 ? 'v1' : 'saved-1',
+            uploaded: false,
+          }),
+        ]),
+      )
+      await saved
+
+      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved here')
+      expect(windows.of(abs('a.txt'))?.identity).toStartWith('a\nsaved-1')
+    })
+
+    it('goes on to the next change when one fails before it is sent', async () => {
+      await start([item('a', 'a.txt'), item('b', 'b.txt')])
+      await read('a', 'a.txt', 'old!')
+      await run(
+        remove('a', 'a.txt'),
+        put('a.txt', 'put in its place'),
+        rename('b', 'b.txt', 'c.txt'),
+      )
+      const real = fs.statSync
+      const stat = spyOn(fs, 'statSync').mockImplementation(((path: string, o?: unknown) => {
+        if (path === abs('a.txt') && o === undefined) {
+          throw Object.assign(new Error('Access is denied'), { code: 'EPERM' })
+        }
+        return (real as (p: string, o?: unknown) => unknown)(path, o)
+      }) as typeof fs.statSync)
+
+      try {
+        await renamesSent()
+      } finally {
+        stat.mockRestore()
+      }
+
+      expect(called('rename')).toEqual([['b', null, 'c.txt']])
+    })
+
+    it('answers an expired page of changes without applying it', async () => {
+      await start([item('a', 'a.txt')])
+
+      const page = await folder.changes({ ...changesOf([], ['a']), expired: true })
+
+      expect(page.expired).toBe(true)
+      expect(readdirSync(root)).toEqual(['a.txt'])
+    })
+
+    it('walks the folder once for the scans asked for while one waits its turn', async () => {
+      await start([item('a', 'a.txt')])
+      const listed = spyOn(fs, 'readdirSync')
+
+      try {
+        await Promise.all([folder.scan(), folder.scan(), folder.scan()])
+        expect(listed.mock.calls.filter(([path]) => path === root)).toHaveLength(1)
+      } finally {
+        listed.mockRestore()
+      }
+    })
   })
 
   describe('keeping a file on the PC and freeing it', () => {
@@ -1391,21 +2550,15 @@ describe('the File Explorer folder', () => {
       expect(windows.of(abs('held.txt'))?.hydrated).toBe(false)
     })
 
-    it('does not dehydrate a file reached through a folder replaced by a link to outside', async () => {
-      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
-      const outside = linkOutside('docs')
-      placeholder(join(outside, 'a.txt'), 'theirs')
-      windows.of(join(outside, 'a.txt'))!.hydrated = true
-
-      expect(await folder.answer('dehydrate', ['a'])).toEqual({ a: 'done' })
-      expect(windows.of(join(outside, 'a.txt'))?.hydrated).toBe(true)
-    })
-
-    it('cannot hand a held file back yet, and says so for a file it does not hold', async () => {
+    it("hands a held file's bytes back as a save, and says so for a file it does not hold", async () => {
       expect(await folder.answer('resend', ['held', 'cloud'])).toEqual({
-        held: 'failed',
+        held: 'asked',
         cloud: 'not-hydrated',
       })
+      await folder.scan()
+
+      expect(called('write')).toEqual([['held', expect.any(String), 'v1']])
+      expect(stored.get('held')?.toString()).toBe('held')
     })
   })
 
@@ -1541,15 +2694,42 @@ describe('the File Explorer folder', () => {
   })
 
   describe('starting again over a folder that is already there', () => {
-    it('finds its placeholders again, with the bytes they hold', async () => {
+    it('finds its placeholders, and sends a save and a new file made while it was not running', async () => {
       await start([item('a', 'a.txt'), item('b', 'b.txt')])
       await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while away')
+      writeFileSync(abs('made.txt'), 'made while away')
 
       await start([item('a', 'a.txt'), item('b', 'b.txt')])
 
-      expect(readdirSync(root).sort()).toEqual(['a.txt', 'b.txt'])
-      expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv1', hydrated: true })
-      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
+      expect(readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'made.txt'])
+      expect(stored.get('a')?.toString()).toBe('saved while away')
+      expect(stored.get('new-made.txt')?.toString()).toBe('made while away')
+    })
+
+    it("does not send a save over another device's newer version after starting again", async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved here')
+      await folder.examine('a.txt')
+
+      // The save has not uploaded, so Windows still has the file out of sync.
+      await start([item('a', 'a.txt', { contentVersion: 'v9', size: 9 })])
+
+      expect(stored.get('a')?.toString()).toBe('saved here')
+      expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv9', hydrated: false })
+    })
+
+    it('does not send a file waiting to upload again each time it starts', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved here')
+      await folder.examine('a.txt')
+      stored.clear()
+
+      await start([item('a', 'a.txt', { contentVersion: 'saved-1', uploaded: false })])
+
+      expect(stored.has('a')).toBe(false)
     })
 
     it.each<{ name: string; before: ProviderItem[]; between?: () => void; after: ProviderItem[] }>([
@@ -1608,15 +2788,147 @@ describe('the File Explorer folder', () => {
       expect(await folder.answer('list', [])).toEqual(['b'])
     })
 
-    it('leaves a folder linked in from outside, and what is in it, alone', async () => {
-      const outside = linkOutside('linked')
-      placeholder(join(outside, 'x.txt'), 'x\nv1')
-
+    it('sends a backup left from a swap save before a restart as a new file, and trashes only that file when it is deleted', async () => {
       await start([item('a', 'a.txt')])
-      expect(existsSync(join(outside, 'x.txt'))).toBe(true)
+      await read('a', 'a.txt', 'old!')
+      // The program renamed the original to its backup and put the new file
+      // in its place while the provider was not running.
+      renameSync(abs('a.txt'), abs('a.bak'))
+      writeFileSync(abs('a.txt'), 'swapped in')
+      createdAs = 'a'
 
-      expect(prune(windows.cloud, root)).toBe('unsent')
-      expect(existsSync(join(outside, 'x.txt'))).toBe(true)
+      library = [item('a', 'a.txt')]
+      folder = createFolder({
+        root,
+        handoffDir,
+        cloud: windows.cloud,
+        daemon,
+        renameHoldMs: 5,
+      })
+      await folder.refresh()
+      // The backup is sent in the scan or in a step after it, by which of the
+      // two files the folder lists first.
+      await settled()
+      expect(called('create')).toEqual([
+        [null, 'a.txt', 'file', expect.any(String)],
+        [null, 'a.bak', 'file', expect.any(String)],
+      ])
+      rmSync(abs('a.bak'))
+      await folder.examine('a.bak')
+      await renamesSent()
+
+      expect(called('trash')).toEqual([['new-a.bak']])
+    })
+  })
+
+  describe('a junction or link in the folder to a folder outside it', () => {
+    const docs = [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })]
+
+    it.each<{
+      name: string
+      /** The library the folder starts over. */
+      items: ProviderItem[]
+      /** The path the link replaces. */
+      at: string
+      /** Made before the folder starts, as while the provider was not running. */
+      early?: true
+      /** Runs once the folder has started, before the link is made. */
+      arrange?: () => Promise<unknown>
+      /** What a program puts in the folder outside, through the link. */
+      put?: (outside: string) => void
+      act: (outside: string) => Promise<unknown>
+      /** Checks, given the folder outside and what `act` answered. */
+      check: (outside: string, answered: unknown) => void
+    }>([
+      {
+        name: 'does not move a file through a folder replaced by a link to outside',
+        items: docs,
+        at: 'docs',
+        put: (outside) => writeFileSync(join(outside, 'a.txt'), 'not the library'),
+        act: () => folder.changes(changesOf([dir('dir:d', 'docs'), item('a', 'a.txt')])),
+        check: (outside) => {
+          expect(readFileSync(join(outside, 'a.txt'), 'utf8')).toBe('not the library')
+          expect(readdirSync(root)).toEqual(['docs'])
+        },
+      },
+      {
+        name: 'does not make a placeholder in a folder replaced by a link to outside',
+        items: [dir('dir:d', 'docs')],
+        at: 'docs',
+        act: () => folder.changes(changesOf([item('a', 'a.txt', { parentId: 'dir:d' })])),
+        check: (outside) => expect(readdirSync(outside)).toEqual([]),
+      },
+      {
+        name: 'does not send a file reached through a folder replaced by a link to outside',
+        items: docs,
+        at: 'docs',
+        arrange: () => read('a', 'docs/a.txt', 'old!'),
+        put: (outside) => writeFileSync(join(outside, 'a.txt'), 'not the library'),
+        act: async () => {
+          await folder.examine('docs/a.txt')
+          await folder.answer('resend', ['a'])
+          await renamesSent()
+          return folder.answer('list', [])
+        },
+        check: (_, listed) => {
+          expect(called('write')).toEqual([])
+          expect(listed).toEqual([])
+        },
+      },
+      {
+        name: 'does not dehydrate a file reached through a folder replaced by a link to outside',
+        items: docs,
+        at: 'docs',
+        put: (outside) => {
+          placeholder(join(outside, 'a.txt'), 'theirs')
+          windows.of(join(outside, 'a.txt'))!.hydrated = true
+        },
+        act: () => folder.answer('dehydrate', ['a']),
+        check: (outside, answered) => {
+          expect(answered).toEqual({ a: 'done' })
+          expect(windows.of(join(outside, 'a.txt'))?.hydrated).toBe(true)
+        },
+      },
+      {
+        name: 'leaves a folder linked in from outside before a start, and what is in it, alone',
+        items: [item('a', 'a.txt')],
+        at: 'linked',
+        early: true,
+        put: (outside) => placeholder(join(outside, 'x.txt'), 'x\nv1'),
+        act: async (outside) => {
+          expect(existsSync(join(outside, 'x.txt'))).toBe(true)
+          return prune(windows.cloud, root)
+        },
+        check: (outside, pruned) => {
+          expect(pruned).toBe('unsent')
+          expect(existsSync(join(outside, 'x.txt'))).toBe(true)
+        },
+      },
+      {
+        name: 'sends nothing for a folder linked in from outside while it runs',
+        items: [item('a', 'a.txt')],
+        at: 'linked',
+        put: (outside) => writeFileSync(join(outside, 'x.txt'), 'not the library'),
+        act: () => folder.examine('linked'),
+        check: (outside) => {
+          expect(called('create')).toEqual([])
+          expect(readFileSync(join(outside, 'x.txt'), 'utf8')).toBe('not the library')
+        },
+      },
+    ])('$name', async ({ items, at, early, arrange, put, act, check }) => {
+      let outside = ''
+      const link = () => {
+        outside = linkOutside(at)
+        put?.(outside)
+      }
+      if (early) link()
+      await start(items)
+      await arrange?.()
+      if (!early) link()
+
+      const answered = await act(outside)
+
+      check(outside, answered)
     })
   })
 })

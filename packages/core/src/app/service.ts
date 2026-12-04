@@ -1234,6 +1234,17 @@ export interface AppService {
     /** Reversible delete. A folder cascades to the files inside it. */
     trash(id: string): Promise<void>
     /**
+     * Takes a file `trash` put in the trash back out, as when the user puts
+     * it back in the system's folder from the Recycle Bin. `version` is the
+     * content version the caller holds, and only the trash entry holding the
+     * trashed version with it comes back, with every version and, for a
+     * folder delete, every file trashed with it. A file with a live version
+     * is answered as it is and nothing comes back, since the trash can hold
+     * older versions of it. Answers the item, or null where no trashed
+     * version of the file has that content version.
+     */
+    restore(id: string, version: string): Promise<ProviderItem | null>
+    /**
      * The current version's file id for each file item, in order. Folders and
      * ids with no visible file are left out.
      */

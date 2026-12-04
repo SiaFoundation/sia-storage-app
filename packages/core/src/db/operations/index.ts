@@ -298,6 +298,7 @@ export {
 export {
   autoPurgeOldTrashedFiles,
   queryTrashedFiles,
+  queryTrashedVersion,
   queryTrashEntries,
   queryTrashEntryCount,
   queryTrashEntryFiles,
