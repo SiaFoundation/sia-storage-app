@@ -94,6 +94,24 @@ export type CloudFiles = {
 const wide = (s: string) => Buffer.from(`${s}\0`, 'utf16le')
 
 /**
+ * Buffers a struct points into by address while a call reads the struct. The
+ * struct holds only the address, which the garbage collector does not see, so
+ * a buffer nothing else refers to can be freed before the call reads it, and
+ * Windows then reads freed memory: a placeholder made that way took a name of
+ * garbage characters.
+ */
+const pointedTo = new Set<Uint8Array>()
+
+function holding<T>(buffers: Uint8Array[], call: () => T): T {
+  for (const buffer of buffers) pointedTo.add(buffer)
+  try {
+    return call()
+  } finally {
+    for (const buffer of buffers) pointedTo.delete(buffer)
+  }
+}
+
+/**
  * An absolute path for a file call. Without the prefix those calls refuse a
  * path over 259 characters, and a file there would read as missing.
  */
@@ -296,7 +314,9 @@ export function connectCloudFiles(root: string): CloudFiles {
       // DISABLE_ON_DEMAND_POPULATION 1 for a folder, since the provider
       // creates every placeholder itself, and MARK_IN_SYNC 2.
       info.writeUInt32LE((placeholder.directory ? 1 : 0) | (placeholder.inSync ? 2 : 0), 68)
-      const code = cf.CfCreatePlaceholders(ptr(wide(dirname(path))), ptr(info), 1, 0, null)
+      const code = holding([name, identity], () =>
+        cf.CfCreatePlaceholders(ptr(wide(dirname(path))), ptr(info), 1, 0, null),
+      )
       const result = info.readInt32LE(72)
       if ([code >>> 0, result >>> 0].some((c) => NAME_TAKEN.includes(c))) return false
       check('CfCreatePlaceholders', code)
@@ -369,7 +389,8 @@ export function connectCloudFiles(root: string): CloudFiles {
       params.writeBigUInt64LE(BigInt(ptr(data)), 16)
       params.writeBigInt64LE(BigInt(offset), 24)
       params.writeBigInt64LE(BigInt(data.length), 32)
-      check('CfExecute(TRANSFER_DATA)', cf.CfExecute(ptr(transferOperation(fetch)), ptr(params)))
+      const code = holding([data], () => cf.CfExecute(ptr(transferOperation(fetch)), ptr(params)))
+      check('CfExecute(TRANSFER_DATA)', code)
     },
 
     failTransfer(fetch, offset, length) {
