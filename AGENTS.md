@@ -262,6 +262,12 @@ to this codebase on first use, and never claim a behavior you have not checked.
 **Changesets.** One file per distinct change in `.changeset/`, kebab-cased. Skip for
 internal refactors, build scripts, and CI.
 
+A changeset describes a change for whoever reads the release, so a change gets one, not
+each PR along the way. A PR needs none when what it changes has not reached a release:
+one step of a feature built over several PRs, a fix to code no release has shipped, or a
+follow-up whose change an existing changeset already covers, which it edits if the
+wording no longer holds. The PR that completes the change writes it.
+
 ```
 ---
 <package>: patch|minor|major
