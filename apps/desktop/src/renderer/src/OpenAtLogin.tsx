@@ -1,7 +1,7 @@
 /*
  * The status window's switch for opening the app at login.
  *
- * macOS keeps the setting, and the user can change it in System Settings while
+ * The system keeps the setting, and the user can change it in its settings while
  * this window is open, so it is read again each time the window comes forward.
  * A build with no app bundle to register, such as a run from source, gets no
  * answer and draws nothing.
@@ -39,7 +39,8 @@ export function OpenAtLogin() {
   const toggle = async (on: boolean) => {
     setRefused(false)
     // Moved ahead of the answer so the switch follows the click. Not for one
-    // turned off in System Settings, which sends the user there and stays off.
+    // turned off in the system's settings, which on macOS sends the user there
+    // and stays off.
     if (status !== 'needs-approval') setStatus(on ? 'on' : 'off')
     const next = await sia.setLoginItem(on).catch(() => null)
     if (next === null) return read()
@@ -48,9 +49,9 @@ export function OpenAtLogin() {
   }
 
   const description = refused
-    ? 'macOS did not add the app to Login Items.'
+    ? terms.loginItemRefused
     : status === 'needs-approval'
-      ? 'Turned off in System Settings, under General > Login Items.'
+      ? terms.loginItemTurnedOff
       : `Keeps the ${terms.fileManager} folder and syncing going after you restart.`
 
   return (

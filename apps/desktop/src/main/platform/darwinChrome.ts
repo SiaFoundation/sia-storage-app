@@ -23,6 +23,12 @@ export const darwinChrome: WindowChrome = {
   // A Dock tile with no window behind it looks like an app that is running
   // with nothing to show.
   windowsHidden: () => app.dock?.hide(),
+  // Electron's default menu stays. Its Edit menu is what makes Cmd-C, Cmd-V,
+  // Cmd-X and Cmd-A work in text fields, since macOS routes them through the
+  // menu bar.
+  applicationMenu: () => {},
+  // A menu bar item is clicked without the app losing focus.
+  trayPressBlursPopover: false,
   // A template image, which the system tints for light and dark menu bars.
   trayImage: () => {
     const image = nativeImage.createFromPath(join(__dirname, '../../assets/tray-Template.png'))

@@ -82,6 +82,8 @@ mock.module('electron', () => ({
   shell: { openExternal: async () => {} },
 }))
 mock.module('./log', () => ({ log: { info: () => {}, error: () => {} } }))
+/** Stands in for Windows, where pressing the tray icon blurs the popover. */
+let trayPressBlurs = false
 mock.module('./platform', () => ({
   windowChrome: () => ({
     mainWindow: () => ({}),
@@ -89,6 +91,9 @@ mock.module('./platform', () => ({
     windowShown: () => {},
     windowsHidden: () => {},
     trayImage: () => ({}),
+    get trayPressBlursPopover() {
+      return trayPressBlurs
+    },
   }),
 }))
 
@@ -209,5 +214,62 @@ describe('the popover', () => {
     expect(popover.getContentSize()[1]).toBe(346)
     const { y, height } = popover.getBounds()
     expect(y + height).toBeLessThanOrEqual(360)
+  })
+})
+
+describe('a tray click while the popover is open', () => {
+  const openPopover = () => {
+    hidePopover()
+    togglePopover(TRAY)
+    const popover = [...built].reverse().find((w) => !w.destroyed && w.titleBar === 0)
+    if (!popover?.visible) throw new Error('no open popover')
+    return popover
+  }
+
+  it('closes it on Windows, where the press blurs it first', () => {
+    trayPressBlurs = true
+    try {
+      const popover = openPopover()
+      popover.emit('blur')
+      togglePopover(TRAY)
+      expect(popover.visible).toBe(false)
+
+      togglePopover(TRAY)
+      expect(popover.visible).toBe(true)
+    } finally {
+      trayPressBlurs = false
+    }
+  })
+
+  it('closes it on Windows when the blur lands after the click, during the account check', () => {
+    trayPressBlurs = true
+    try {
+      const popover = openPopover()
+      const clickedAt = Date.now()
+      popover.emit('blur')
+      togglePopover(TRAY, clickedAt)
+      expect(popover.visible).toBe(false)
+    } finally {
+      trayPressBlurs = false
+    }
+  })
+
+  it('opens it on Windows for a click well after the popover lost focus elsewhere', () => {
+    trayPressBlurs = true
+    try {
+      const popover = openPopover()
+      popover.emit('blur')
+      togglePopover(TRAY, Date.now() + 1_000)
+      expect(popover.visible).toBe(true)
+    } finally {
+      trayPressBlurs = false
+    }
+  })
+
+  it('opens it on macOS straight after a blur, since a tray press there does not blur it', () => {
+    const popover = openPopover()
+    popover.emit('blur')
+    togglePopover(TRAY)
+    expect(popover.visible).toBe(true)
   })
 })

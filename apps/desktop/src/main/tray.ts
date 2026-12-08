@@ -21,10 +21,13 @@ export function createTray(): Tray {
   item.setToolTip('Sia Storage')
 
   item.on('click', (_event, bounds) => {
+    // Taken before the daemon round trip, which `togglePopover` compares a
+    // blur against and which can take longer than the window it allows.
+    const clickedAt = Date.now()
     // Only the daemon's own no opens sign-in. One that cannot answer gets the
     // popover, which says it is not running.
     void Daemon.accountState().then((has) =>
-      has === false ? showMainWindow() : togglePopover(bounds),
+      has === false ? showMainWindow() : togglePopover(bounds, clickedAt),
     )
   })
   item.on('right-click', () => {

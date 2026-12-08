@@ -19,7 +19,14 @@ mock.module('electron', () => ({
   app: { getName: () => 'sia.storage.desktop.dev', isPackaged: false },
 }))
 
-const { createLoginItem, enabledByDefault } = await import('./loginItem')
+const {
+  createLoginItem,
+  electronLoginItemSystem,
+  enabledByDefault,
+  OPENED_AT_LOGIN_ARG,
+  relaunchArgs,
+  wasOpenedAtLogin,
+} = await import('./loginItem')
 
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true })
@@ -154,5 +161,86 @@ describe('set', () => {
     const item = createLoginItem({ system, enableByDefault: false, choiceFile })
     expect(item.set(true)).toBe('needs-approval')
     expect(system.settingsOpened).toBe(1)
+  })
+})
+
+/**
+ * Electron's calls on Windows, against a stand-in for the Run registry entry
+ * that answers `openAtLogin` only when asked with the arguments it was set
+ * with, as Electron does.
+ */
+function fakeWindowsElectron() {
+  const fake = {
+    entry: null as { args: string[] } | null,
+    /** Set when the user turned the entry off in Settings > Apps > Startup. */
+    turnedOff: false,
+    getLoginItemSettings: (options?: { args?: string[] }) => {
+      const args = options?.args ?? []
+      return {
+        openAtLogin: fake.entry !== null && fake.entry.args.join(' ') === args.join(' '),
+        executableWillLaunchAtLogin: fake.entry !== null && !fake.turnedOff,
+      } as Electron.LoginItemSettings
+    },
+    setLoginItemSettings: (settings: Electron.Settings) => {
+      fake.entry = settings.openAtLogin ? { args: settings.args ?? [] } : null
+      // Electron's `enabled` defaults to true, which approves the entry again.
+      if (settings.openAtLogin && settings.enabled !== false) fake.turnedOff = false
+    },
+  }
+  return fake
+}
+
+describe('the login item on Windows', () => {
+  it('registers with the startup argument and reads back on, then off', () => {
+    const electron = fakeWindowsElectron()
+    const system = electronLoginItemSystem('win32', electron, () => {})
+    const item = createLoginItem({ system, enableByDefault: false, choiceFile })
+    expect(item.status()).toBe('off')
+
+    expect(item.set(true)).toBe('on')
+    expect(electron.entry).toEqual({ args: [OPENED_AT_LOGIN_ARG] })
+
+    expect(item.set(false)).toBe('off')
+    expect(electron.entry).toBeNull()
+  })
+
+  it('reads an entry turned off in Settings as needing approval, and the switch turns it back on', () => {
+    const electron = fakeWindowsElectron()
+    electron.entry = { args: [OPENED_AT_LOGIN_ARG] }
+    electron.turnedOff = true
+    let settingsOpened = 0
+    const system = electronLoginItemSystem('win32', electron, () => settingsOpened++)
+    const item = createLoginItem({ system, enableByDefault: false, choiceFile })
+    expect(item.status()).toBe('needs-approval')
+
+    expect(item.set(true)).toBe('on')
+    expect(settingsOpened).toBe(0)
+  })
+
+  it('turns on by default the first time the PC has an account', async () => {
+    const electron = fakeWindowsElectron()
+    const system = electronLoginItemSystem('win32', electron, () => {})
+    const item = createLoginItem({ system, enableByDefault: true, choiceFile })
+    await item.applyDefault(hasAccount)
+    expect(item.status()).toBe('on')
+  })
+
+  it('tells a launch at login from the startup argument', () => {
+    const electron = fakeWindowsElectron()
+    expect(wasOpenedAtLogin('win32', electron, ['Sia Storage.exe', OPENED_AT_LOGIN_ARG])).toBe(true)
+    expect(wasOpenedAtLogin('win32', electron, ['Sia Storage.exe'])).toBe(false)
+  })
+
+  it('leaves macOS to say whether it opened the app at login', () => {
+    const electron = {
+      getLoginItemSettings: () => ({ wasOpenedAtLogin: true }) as Electron.LoginItemSettings,
+    }
+    expect(wasOpenedAtLogin('darwin', electron, ['Sia Storage'])).toBe(true)
+  })
+})
+
+describe('relaunchArgs', () => {
+  it('drops the login argument, so the app signed out of comes back as an ordinary launch', () => {
+    expect(relaunchArgs(['Sia Storage.exe', OPENED_AT_LOGIN_ARG, '--other'])).toEqual(['--other'])
   })
 })
