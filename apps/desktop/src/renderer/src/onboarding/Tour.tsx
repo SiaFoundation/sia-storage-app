@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react'
 import { sia } from '../api'
 import { PLAIN_BUTTON, PRIMARY_BUTTON } from '../buttons'
 import type { SetupStep } from '../model'
-import { FinderMock } from './FinderMock'
+import { FolderArt } from './FolderArt'
 import { PhoneMock } from './PhoneMock'
 import { PhotoPile } from './PhotoPile'
 import { Providers } from './Providers'
@@ -20,7 +20,6 @@ import { SetupChip } from './SetupChip'
 import { ShardField } from './ShardField'
 import { HEADING, LEAD, Shell } from './Shell'
 import { moved, type SlideId, slides } from './slides'
-import { terms } from '../terms'
 
 const LINK =
   'cursor-default border-none bg-transparent p-0 text-[11px] text-secondary underline ' +
@@ -89,8 +88,7 @@ function Stage({ id, finderName }: { id: SlideId; finderName: string }) {
         </div>
       )
     case 'finder':
-      // Only Finder's window is drawn, so the others show the photos the setup view does.
-      return terms.folderArt ? <FinderMock finderName={finderName} /> : <PhotoPile mode="preview" />
+      return <FolderArt finderName={finderName} />
     case 'phone':
       return <PhoneMock />
   }

@@ -12,9 +12,9 @@
  * mock is. Redrawn at the stage's size there would be room for one column.
  */
 
-import { useEffect, useState } from 'react'
+import { FinderItemIcon, FOLDER_PATH } from '../itemIcons'
+import { Glyph, useLightAppearance } from './drawing'
 import { FILES, FOLDERS } from './library'
-import { FinderItemIcon, FOLDER_PATH } from '../finderIcons'
 
 /** The mock screen in its own points, and how far it is scaled to fit the stage. */
 const SCREEN = { width: 800, height: 520 }
@@ -57,50 +57,6 @@ const LIGHT: Palette = {
   label: 'rgba(0,0,0,0.88)',
   secondary: 'rgba(0,0,0,0.5)',
   glyph: 'rgba(0,0,0,0.70)',
-}
-
-/** Finder follows the system's appearance, so the mock of it does too. */
-function usePalette(): Palette {
-  const [light, setLight] = useState(
-    () => window.matchMedia('(prefers-color-scheme: light)').matches,
-  )
-  useEffect(() => {
-    const query = window.matchMedia('(prefers-color-scheme: light)')
-    const onChange = () => setLight(query.matches)
-    query.addEventListener('change', onChange)
-    return () => query.removeEventListener('change', onChange)
-  }, [])
-  return light ? LIGHT : DARK
-}
-
-/** An 18-unit stroked glyph, the weight Finder's sidebar and toolbar draw in. */
-function Glyph({
-  children,
-  size = 18,
-  color,
-  width = 1.4,
-}: {
-  children: React.ReactNode
-  size?: number
-  color: string
-  width?: number
-}) {
-  return (
-    <svg
-      viewBox="0 0 18 18"
-      width={size}
-      height={size}
-      fill="none"
-      stroke={color}
-      strokeWidth={width}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      style={{ flexShrink: 0 }}
-    >
-      {children}
-    </svg>
-  )
 }
 
 const CLOUD_PATH = 'M5.2 13.6a3.2 3.2 0 0 1-.4-6.4 4.3 4.3 0 0 1 8.3 1.1 2.7 2.7 0 0 1-.2 5.3z'
@@ -578,7 +534,8 @@ function FinderWindow({ palette, finderName }: { palette: Palette; finderName: s
 }
 
 export function FinderMock({ finderName }: { finderName: string }) {
-  const palette = usePalette()
+  // Finder follows the system's appearance, so the mock of it does too.
+  const palette = useLightAppearance() ? LIGHT : DARK
   return (
     <div
       data-testid="finder-mock"

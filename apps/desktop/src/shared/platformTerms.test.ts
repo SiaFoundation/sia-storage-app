@@ -17,4 +17,10 @@ describe('platform terms', () => {
     expect(platformTerms('win32').loginItemTurnedOff).toContain('Apps > Startup')
     expect(platformTerms('win32').loginItemRefused).not.toContain('macOS')
   })
+
+  it("draws each platform's own file manager, and none where the app has no drawing of it", () => {
+    expect(platformTerms('darwin').folderArt).toBe('finder')
+    expect(platformTerms('win32').folderArt).toBe('explorer')
+    expect(platformTerms('linux').folderArt).toBeNull()
+  })
 })

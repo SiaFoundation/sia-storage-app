@@ -27,30 +27,30 @@ import { type ReactNode, useEffect, useRef, useState } from 'react'
 import useSWR from 'swr'
 import { sia } from './api'
 import { PLAIN_BUTTON, PRIMARY_BUTTON, SMALL_BUTTON } from './buttons'
-import { FinderItemIcon } from './finderIcons'
+import { ItemIcon } from './itemIcons'
 import { ROW, Section } from './Group'
 import { CheckCircle, Circle, Link } from './icons'
 import { formatBytes } from './model'
 import { folderName, groupByFolder } from './shareModel'
 import { useAppInfo } from './useAppInfo'
 
-/** The files as Finder shows them: each folder with its icon, and its files under it. */
+/** The files as the file manager shows them: each folder with its icon, and its files under it. */
 function SharedFiles({ files }: { files: ShareFile[] }) {
-  // The name the top of the library goes by in Finder differs per build.
+  // The name the top of the library goes by in the file manager differs per build.
   const libraryName = useAppInfo()?.finderName ?? 'Sia Storage'
   return (
     <div className="flex flex-col gap-1">
       {groupByFolder(files).map((group) => (
         <div key={group.folder ?? ''} className="flex flex-col gap-1">
           <span className="flex min-w-0 items-center gap-1.5" title={group.folder ?? libraryName}>
-            <FinderItemIcon folder />
+            <ItemIcon folder />
             <span data-testid="share-folder" className="truncate text-[12px] text-secondary">
               {folderName(group.folder, libraryName)}
             </span>
           </span>
           {group.files.map((file) => (
             <span key={file.fileId} className="flex min-w-0 items-center gap-1.5 pl-[22px]">
-              <FinderItemIcon folder={false} />
+              <ItemIcon folder={false} />
               <span data-testid="share-file" className="min-w-0 flex-auto truncate">
                 {file.name}
               </span>

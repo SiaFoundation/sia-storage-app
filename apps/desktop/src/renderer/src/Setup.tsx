@@ -23,7 +23,7 @@ import {
   setupSteps,
   type StepState,
 } from './model'
-import { FinderMock } from './onboarding/FinderMock'
+import { FolderArt } from './onboarding/FolderArt'
 import { PhotoPile } from './onboarding/PhotoPile'
 import { HEADING, LEAD, Shell } from './onboarding/Shell'
 import { Tour } from './onboarding/Tour'
@@ -159,13 +159,7 @@ export function Setup({ onDone }: { onDone: () => void }) {
 
   return (
     <Shell
-      stage={
-        mountable && terms.folderArt ? (
-          <FinderMock finderName={finderName} />
-        ) : (
-          <PhotoPile mode="preview" />
-        )
-      }
+      stage={mountable ? <FolderArt finderName={finderName} /> : <PhotoPile mode="preview" />}
       caption={
         mountable
           ? `Sia Storage stays in the ${terms.iconArea}. Your files are under ${finderName} in ${terms.fileManager}.`

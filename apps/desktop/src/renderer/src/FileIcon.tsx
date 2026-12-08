@@ -1,7 +1,8 @@
 /*
- * A file's icon in a list, as Finder draws it with icon previews on: a photo
- * or video shows its own thumbnail, and every other file, or a photo whose
- * thumbnail has not synced yet, shows the icon macOS uses for its type.
+ * A file's icon in a list, as Finder or File Explorer draws it with previews
+ * on: a photo or video shows its own thumbnail, and every other file, or a
+ * photo whose thumbnail has not synced yet, shows the icon the system uses
+ * for its type.
  */
 
 import { useApp } from '@siastorage/core/app'
@@ -11,7 +12,7 @@ import { useState } from 'react'
 import useSWR from 'swr'
 import { fileExtension } from './activityModel'
 import { sia } from './api'
-import { FinderItemIcon } from './finderIcons'
+import { ItemIcon } from './itemIcons'
 
 /** 64px is the smaller of the two thumbnails the library keeps, and covers a 32pt slot at 2x. */
 const THUMB_SIZE = 64
@@ -65,7 +66,7 @@ export function FileIcon({ id, name, type }: { id: string; name: string; type: s
       {typeIcon ? (
         <img src={typeIcon} alt="" draggable={false} className="size-8" />
       ) : (
-        <FinderItemIcon folder={false} size={24} />
+        <ItemIcon folder={false} size={24} />
       )}
     </span>
   )
