@@ -333,7 +333,12 @@ command from the worktree's source with the device's data directory.
 several files in one call. It reads what File Explorer draws a file's status
 icon from, whether the file is cloud-only, pinned or unpinned and whether its
 placeholder is in sync, which is the tick against the sync-pending arrows.
-`providerLog()` is its `extensionLog()`.
+`providerLog()` is its `extensionLog()`. `signOut()` signs out through the
+app's More menu and its dialog, by UI Automation in the VM, and
+`syncRootRegistered()` says whether Windows still has the folder as a sync
+root. `start({ appEnv })` starts the app again with more in its environment,
+such as `SIA_REMOVE_QUIET_MS`, which cuts how long the app lets the folder's
+removal at sign-out go without a line from the provider.
 
 A `cli` device's `mount()` stands in for a file manager's folder, which a
 daemon alone does not have. It keeps a copy of each file opened or created

@@ -2619,16 +2619,19 @@ describe('the File Explorer folder', () => {
   })
 
   describe('removing the folder on sign-out', () => {
-    it('deletes everything the library holds, and the folder with it', async () => {
+    it('deletes everything the library holds, and the folder with it, reporting each file and folder it looks at', async () => {
       await start([
         dir('dir:d', 'docs'),
         item('a', 'a.txt', { parentId: 'dir:d' }),
         item('b', 'b.txt'),
       ])
       await read('b', 'b.txt', 'old!')
+      let reported = 0
 
-      expect(prune(windows.cloud, root)).toBe('removed')
+      expect(prune(windows.cloud, root, root, null, [], () => reported++)).toBe('removed')
       expect(existsSync(root)).toBe(false)
+      // The folder itself, docs, docs/a.txt and b.txt.
+      expect(reported).toBe(4)
     })
 
     it('leaves a file saved and never sent, a file that was never a placeholder, and their folders', async () => {

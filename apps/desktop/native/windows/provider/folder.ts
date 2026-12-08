@@ -250,7 +250,8 @@ export const TEARDOWN_RECORD = '.sia-storage-teardown'
  * `busy`, for the caller to delete later. A file whose bytes have not
  * uploaded and are held by `library`, which dropped the item, is removed. Any
  * other library never had them, and sign-out, which passes none, keeps them,
- * since the daemon's copy may not outlive the account.
+ * since the daemon's copy may not outlive the account. `progress` is called
+ * for each file and folder it looks at.
  */
 export function prune(
   cloud: CloudFiles,
@@ -258,6 +259,7 @@ export function prune(
   path = root,
   library: string | null = null,
   busy: string[] = [],
+  progress: () => void = () => {},
 ): 'removed' | 'unsent' | 'busy' {
   const realRoot = realpathSync.native(root)
   // Windows answers EBUSY for a file a program has open, and EPERM for one
@@ -281,6 +283,7 @@ export function prune(
     return 'removed'
   }
   const remove = (path: string): 'removed' | 'unsent' | 'busy' => {
+    progress()
     let names: string[] | null
     try {
       // Gone since it was listed, as a lock file is when its program closes.

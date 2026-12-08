@@ -35,6 +35,10 @@ const fails = (mode: 'serve' | 'remove') => join(appDir, `${mode}-fails`)
 const pending = join(appDir, 'remove-pending')
 /** A file a test creates to have the stand-in's `remove` never exit, as one waiting on a PowerShell call that never returns. */
 const hangs = join(appDir, 'remove-hangs')
+/** A file a test creates to have the stand-in's `remove` print a line every 100ms for 1.5 seconds and then exit 0, as one deleting a large library's files. */
+const slow = join(appDir, 'remove-slow')
+/** A file a test creates to have the stand-in's `remove` print a line every 100ms for 600ms and then never exit, as one whose deletes went on until a PowerShell call hung. */
+const stalls = join(appDir, 'remove-stalls')
 /** A file a test creates to have `serve` behave one of the ways the stand-in below names. */
 const serve = (how: 'deaf' | 'dies' | 'flaps' | 'lingers' | 'silent' | 'split' | 'taken') =>
   join(appDir, `serve-${how}`)
@@ -45,7 +49,15 @@ const [mode, ...args] = process.argv.slice(2)
 appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ mode, args, socket: process.env.SIA_PROVIDER_SOCKET }) + '\\n')
 if (existsSync(${JSON.stringify(appDir)} + '/' + mode + '-fails')) process.exit(3)
 if (mode === 'remove' && existsSync(${JSON.stringify(appDir)} + '/remove-hangs')) setInterval(() => {}, 1_000)
-else if (mode === 'remove') process.exit(existsSync(${JSON.stringify(appDir)} + '/remove-pending') ? 2 : 0)
+else if (mode === 'remove' && existsSync(${JSON.stringify(appDir)} + '/remove-slow')) {
+  process.stdout.write('removing\\n')
+  setInterval(() => process.stdout.write('removing\\n'), 100)
+  setTimeout(() => process.exit(0), 1_500)
+} else if (mode === 'remove' && existsSync(${JSON.stringify(appDir)} + '/remove-stalls')) {
+  const ticks = setInterval(() => process.stdout.write('removing\\n'), 100)
+  setTimeout(() => clearInterval(ticks), 600)
+  setInterval(() => {}, 1_000)
+} else if (mode === 'remove') process.exit(existsSync(${JSON.stringify(appDir)} + '/remove-pending') ? 2 : 0)
 if (existsSync(${JSON.stringify(appDir)} + '/serve-taken')) {
   process.stdout.write('taken\\n')
   process.exit(1)
@@ -175,6 +187,28 @@ describe('the Windows folder provider, as the app runs it', () => {
   it('ends a removal that does not finish in time and holds the wipe, so signing out never waits on it for good', async () => {
     writeFileSync(hangs, '')
     const platform = createWindowsIntegration({ removeMs: 1_000 })
+    await platform.start(config)
+
+    await platform.stop({ remove: true })
+
+    expect(platform.status()).toBe('error')
+    expect(modes()).toEqual(['serve', 'stopped', 'remove'])
+  })
+
+  it('lets a removal run past the limit for as long as it keeps printing that it is still going', async () => {
+    writeFileSync(slow, '')
+    const platform = createWindowsIntegration({ removeMs: 500 })
+    await platform.start(config)
+
+    await platform.stop({ remove: true })
+
+    expect(platform.status()).toBe('absent')
+    expect(modes()).toEqual(['serve', 'stopped', 'remove'])
+  })
+
+  it('ends a removal that printed for a while and then went quiet', async () => {
+    writeFileSync(stalls, '')
+    const platform = createWindowsIntegration({ removeMs: 500 })
     await platform.start(config)
 
     await platform.stop({ remove: true })
