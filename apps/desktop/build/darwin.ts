@@ -129,7 +129,11 @@ export async function build(env: BuildEnv, options: BuildOptions = {}): Promise<
   const swiftBuild = join(out, 'swift-build')
   const runtimePath = join(resources, daemonRuntimeName(env.appName))
   await installApp(resources, env, stamp, daemonBuild)
-  await buildDaemon(resources, runtimePath, daemonBuild)
+  // Whichever bun is first on PATH is the one that ships, so two builds of one
+  // commit can carry different runtimes.
+  const bun = (await $`which bun`.text()).trim()
+  await buildDaemon(resources, daemonBuild, '@siafoundation/sia-storage-darwin-arm64')
+  await $`cp ${bun} ${runtimePath}`
   await compileShared(swiftBuild)
   await compileExtension(join(appexContents, 'MacOS', 'SiaFileProvider'), swiftBuild)
   await compileAgent(join(agentContents, 'MacOS', AGENT_NAME))
@@ -210,7 +214,8 @@ async function installApp(
 }
 
 /**
- * Ships the daemon as the Bun runtime plus a script, not a compiled binary.
+ * Bundles the daemon's script and puts the SDK's native addon beside it. The
+ * daemon ships as the Bun runtime plus this script, not a compiled binary.
  *
  * `bun build --compile` appends the JavaScript and native addons after the
  * Mach-O, and codesign leaves Bun unable to find that payload: every SDK call
@@ -218,10 +223,11 @@ async function installApp(
  * payload to lose, the addon is an ordinary file, and signing the runtime is
  * signing a stock executable.
  */
-async function buildDaemon(
+export async function buildDaemon(
   resources: string,
-  runtimePath: string,
   daemonBuild: string,
+  /** The SDK's native addon package for the platform the build targets. */
+  addon: string,
 ): Promise<void> {
   const entry = join(repoRoot, 'apps', 'cli', 'src', 'index.ts')
   const define = `SIA_DAEMON_BUILD=${JSON.stringify(daemonBuild)}`
@@ -231,15 +237,9 @@ async function buildDaemon(
     repoRoot,
   )
 
-  // Whichever bun is first on PATH is the one that ships, so two builds of one
-  // commit can carry different runtimes.
-  const bun = (await $`which bun`.text()).trim()
-  await $`cp ${bun} ${runtimePath}`
-
-  const addon = '@siafoundation/sia-storage-darwin-arm64'
   const destination = join(resources, 'node_modules', addon)
   mkdirSync(dirname(destination), { recursive: true })
-  await $`cp -R ${join(repoRoot, 'node_modules', addon)} ${destination}`
+  cpSync(join(repoRoot, 'node_modules', addon), destination, { recursive: true })
 }
 
 /**
