@@ -15,7 +15,7 @@
  * keep Electron's icon and the tray takes the macOS menu bar image.
  */
 
-import { nativeImage, nativeTheme } from 'electron'
+import { Menu, nativeImage, nativeTheme } from 'electron'
 import { join } from 'node:path'
 import { buildVariant } from '../paths'
 import type { WindowChrome } from './types'
@@ -43,6 +43,19 @@ export const standardChrome: WindowChrome = {
   popover: () => ({ backgroundColor: background(), icon: icon('windows') }),
   windowShown: () => {},
   windowsHidden: () => {},
+  // Electron's default menu (Reload, Toggle Developer Tools, Learn More)
+  // otherwise opens on Alt over the main window. Chromium handles Ctrl-C,
+  // Ctrl-V, Ctrl-X and Ctrl-A in text fields itself off macOS, so they keep
+  // working without the menu's Edit items. Dev and test builds keep it for
+  // its Developer Tools shortcut.
+  applicationMenu: () => {
+    const shipped = buildVariant() === 'prod' || buildVariant() === 'beta'
+    if (process.platform === 'win32' && shipped) Menu.setApplicationMenu(null)
+  },
+  // Pressing an icon in the notification area moves the focus to the taskbar.
+  get trayPressBlursPopover() {
+    return process.platform === 'win32'
+  },
   trayImage: () =>
     nativeImage.createFromPath(
       icon('windows-tray') ?? join(__dirname, '../../assets/tray-Template.png'),

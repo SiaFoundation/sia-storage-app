@@ -17,6 +17,15 @@ export type PlatformTerms = {
   fileManager: string
   /** Where the app's icon lives while no window is open. */
   iconArea: string
+  /**
+   * Where to look when the icon is not in sight. Windows 11 keeps a new app's
+   * notification area icon behind the ^ arrow until the user pins it.
+   */
+  iconHint?: string
+  /** What the Open at login switch says when the system refused to add the app. */
+  loginItemRefused: string
+  /** What the switch says of a login item the user turned off in the system's settings. */
+  loginItemTurnedOff: string
   /** The file manager's command that drops a file's downloaded copy. */
   removeDownload: string
   /** The part of the file manager's window that lists the folder by name. */
@@ -47,6 +56,8 @@ const DARWIN: PlatformTerms = {
   system: 'macOS',
   fileManager: 'Finder',
   iconArea: 'menu bar',
+  loginItemRefused: 'macOS did not add the app to Login Items.',
+  loginItemTurnedOff: 'Turned off in System Settings, under General > Login Items.',
   removeDownload: 'Remove Download',
   folderList: 'sidebar',
   preparing: 'macOS is listing your folders, so that they open without a wait.',
@@ -58,7 +69,10 @@ const WIN32: PlatformTerms = {
   computer: 'PC',
   system: 'Windows',
   fileManager: 'File Explorer',
-  iconArea: 'taskbar',
+  iconArea: 'notification area',
+  iconHint: 'If the icon is not in sight, select the ^ arrow near the clock.',
+  loginItemRefused: 'Windows did not add the app to its startup apps.',
+  loginItemTurnedOff: 'Turned off in Settings, under Apps > Startup.',
   removeDownload: 'Free up space',
   folderList: 'navigation pane',
   preparing:
@@ -72,6 +86,8 @@ const OTHER: PlatformTerms = {
   system: 'the system',
   fileManager: 'file manager',
   iconArea: 'system tray',
+  loginItemRefused: 'The system did not add the app to its startup apps.',
+  loginItemTurnedOff: "Turned off in the system's settings.",
   removeDownload: 'free up space',
   folderList: 'sidebar',
   preparing: 'Your folders are being listed, so that they open without a wait.',

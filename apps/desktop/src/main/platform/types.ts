@@ -113,4 +113,12 @@ export interface WindowChrome {
   windowShown(): void
   /** The app has no window on screen, at launch and after the main window closes. */
   windowsHidden(): void
+  /** Sets up the app's menu at launch, before any window opens. */
+  applicationMenu(): void
+  /**
+   * Whether pressing the tray icon takes the focus from the popover, which
+   * hides it on blur before the click's toggle runs. The tray toggles only
+   * after asking the daemon for the account, so the blur always comes first.
+   */
+  trayPressBlursPopover: boolean
 }

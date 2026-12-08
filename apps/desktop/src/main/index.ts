@@ -19,7 +19,14 @@ import { Daemon, type DaemonIdentity, type DaemonSpawn, expectedDaemonBuild } fr
 import { forcedResetPending } from './forcedReset'
 import { confirmSignOut, warnWipeBlocked, wipeLibrary } from './signout'
 import { log } from './log'
-import { createLoginItem, enabledByDefault, type LoginItem } from './loginItem'
+import {
+  createLoginItem,
+  electronLoginItemSystem,
+  enabledByDefault,
+  type LoginItem,
+  relaunchArgs,
+  wasOpenedAtLogin,
+} from './loginItem'
 import { endpointMarker } from '@siastorage/core/lib/ipcEndpoint'
 import {
   copyTerms,
@@ -54,14 +61,14 @@ function createAppLoginItem(): LoginItem | null {
   const settingsUrl = loginItemSettingsUrl()
   if (!app.isPackaged || !settingsUrl) return null
   return createLoginItem({
-    system: {
-      status: () => app.getLoginItemSettings().status,
-      set: (on) => app.setLoginItemSettings({ openAtLogin: on }),
-      openSettings: () =>
+    system: electronLoginItemSystem(
+      process.platform,
+      app,
+      () =>
         void shell
           .openExternal(settingsUrl)
           .catch((e) => log.error('login_item', 'settings_not_opened', { error: e as Error })),
-    },
+    ),
     enableByDefault: enabledByDefault(buildVariant()),
     choiceFile: join(app.getPath('userData'), 'open-at-login.json'),
   })
@@ -207,7 +214,7 @@ if (!app.requestSingleInstanceLock()) {
         await warnWipeBlocked('Clearing the local library failed. Open Logs, then sign out again.')
       }
     }
-    app.relaunch()
+    app.relaunch({ args: relaunchArgs(process.argv) })
     app.exit(0)
   }
 
@@ -267,9 +274,9 @@ if (!app.requestSingleInstanceLock()) {
     // Tray-only until the user asks for a window: a dock tile with no window
     // behind it is worse than no tile.
     chrome.windowsHidden()
-    // Only true when macOS opened the app as a login item, and read here
-    // because Electron sets it from the launch event.
-    const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin
+    chrome.applicationMenu()
+    // Read here because on macOS Electron sets it from the launch event.
+    const openedAtLogin = wasOpenedAtLogin(process.platform, app, process.argv)
 
     let trayUp = false
 

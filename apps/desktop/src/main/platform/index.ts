@@ -31,9 +31,10 @@ export function createPlatformIntegration(): PlatformIntegration {
  * send a person to. Null where the app does not offer the switch yet.
  */
 export function loginItemSettingsUrl(): string | null {
-  return process.platform === 'darwin'
-    ? 'x-apple.systempreferences:com.apple.LoginItems-Settings.extension'
-    : null
+  if (process.platform === 'darwin')
+    return 'x-apple.systempreferences:com.apple.LoginItems-Settings.extension'
+  if (process.platform === 'win32') return 'ms-settings:startupapps'
+  return null
 }
 
 export function windowChrome(): WindowChrome {

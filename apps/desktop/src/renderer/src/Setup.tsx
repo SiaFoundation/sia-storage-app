@@ -182,7 +182,7 @@ export function Setup({ onDone }: { onDone: () => void }) {
         </h1>
         <p className={LEAD}>
           {finished
-            ? `Your library is on this ${terms.computer}. Sia Storage keeps it in sync from the ${terms.iconArea}.`
+            ? `Your library is on this ${terms.computer}. Sia Storage keeps it in sync from the ${terms.iconArea}.${terms.iconHint ? ` ${terms.iconHint}` : ''}`
             : failed
               ? 'One step could not finish. The reason is under it.'
               : 'This happens once, and carries on if you close the window.'}

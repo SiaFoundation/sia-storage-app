@@ -19,7 +19,8 @@ export type AppInfo = {
 
 /**
  * Whether the app opens at login. `needs-approval` is a login item the user
- * turned off in System Settings, which only System Settings can turn back on.
+ * turned off in the system's settings. On macOS only System Settings can turn
+ * it back on, and on Windows the switch can.
  */
 export type LoginItemStatus = 'on' | 'off' | 'needs-approval'
 

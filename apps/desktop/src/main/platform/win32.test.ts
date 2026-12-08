@@ -79,6 +79,7 @@ if (existsSync(${JSON.stringify(appDir)} + '/serve-split')) {
 
 mock.module('electron', () => ({
   app: { getAppPath: () => appDir, getName: () => 'test' },
+  Menu: {},
   nativeImage: {},
   nativeTheme: {},
 }))

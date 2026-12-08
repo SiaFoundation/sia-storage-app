@@ -52,6 +52,11 @@ const POPOVER_MARGIN = 8
  */
 const MAX_RELOADS = 3
 const RELOAD_WINDOW_MS = 60_000
+/**
+ * How long before a tray click a blur that hid the popover counts as caused by
+ * that click. See `togglePopover`.
+ */
+const BLUR_CLICK_MS = 300
 
 let mainWindow: BrowserWindow | null = null
 /** Set once the renderer has reported the main window's size. Until then it is not shown. */
@@ -64,6 +69,8 @@ let quitting = false
 let held = false
 /** Kept so a resized popover can be re-anchored to the icon it opened from. */
 let lastTrayBounds: Rectangle | null = null
+/** When the popover last hid on losing focus, in `Date.now()` time. */
+let blurHiddenAt = -Infinity
 
 /** The one path that lets the app actually exit. */
 export function beginQuit(): void {
@@ -308,7 +315,9 @@ export function createPopover(): BrowserWindow {
   // focus, and while something the popover opened holds it instead.
   window.on('blur', () => {
     if (held) return
-    if (!window.webContents.isDevToolsOpened()) window.hide()
+    if (window.webContents.isDevToolsOpened()) return
+    window.hide()
+    blurHiddenAt = Date.now()
   })
 
   window.webContents.setWindowOpenHandler(({ url }) => openExternally(url))
@@ -334,7 +343,10 @@ export function holdPopover(): () => void {
     // The blur that would have hidden the popover may have fired while held,
     // e.g. when the menu closed by a switch to another app, so it is replayed
     // rather than waiting for a focus change that is not coming.
-    if (popover && !popover.isDestroyed() && !popover.isFocused()) popover.hide()
+    if (popover && !popover.isDestroyed() && !popover.isFocused()) {
+      popover.hide()
+      blurHiddenAt = Date.now()
+    }
   }
 }
 
@@ -344,13 +356,23 @@ export function holdPopover(): () => void {
  * A tray host that reports no geometry leaves the pointer as the only anchor,
  * and it is read now rather than at the resize that follows the first render,
  * by which time it has moved and the window would chase it.
+ *
+ * `clickedAt` is when the tray's click arrived. On Windows the press that
+ * clicks the icon first takes the focus from an open popover, which hides on
+ * blur, so a click meant to close it would find it hidden and open it again.
+ * A blur-hide from `BLUR_CLICK_MS` before the click onwards is taken as that
+ * press, and the click leaves the popover closed.
  */
-export function togglePopover(trayBounds: Rectangle): void {
+export function togglePopover(trayBounds: Rectangle, clickedAt = Date.now()): void {
   // No window opens once a quit has begun. See `showMainWindow`.
   if (quitting) return
   const window = createPopover()
   if (window.isVisible()) {
     window.hide()
+    return
+  }
+  if (chrome.trayPressBlursPopover && blurHiddenAt >= clickedAt - BLUR_CLICK_MS) {
+    blurHiddenAt = -Infinity
     return
   }
   lastTrayBounds = hasGeometry(trayBounds)
