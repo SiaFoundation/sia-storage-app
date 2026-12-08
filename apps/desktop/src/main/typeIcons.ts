@@ -1,6 +1,6 @@
 /*
- * The icon macOS draws for a type of file, for windows that list files the
- * way Finder does.
+ * The icon the system draws for a type of file, for windows that list files
+ * the way the file manager does.
  *
  * The system hands out a type's icon only for a path, and library files are
  * not on disk under their names, so an empty file with the extension stands

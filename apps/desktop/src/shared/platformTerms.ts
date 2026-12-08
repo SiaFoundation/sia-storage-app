@@ -44,11 +44,12 @@ export type PlatformTerms = {
    */
   hasFolder: boolean
   /**
-   * Whether the app has a drawing of this platform's file manager with the
-   * folder in it. The only one drawn is Finder's window, and the tour and the
-   * setup view show photos in its place elsewhere.
+   * Which file manager the app draws for this platform: its window with the
+   * folder in it, in the tour and the setup view, and its folder and file
+   * icons in the app's lists. Null where the app has no drawing of the file
+   * manager, where those views show photos and the lists Finder's icons.
    */
-  folderArt: boolean
+  folderArt: 'finder' | 'explorer' | null
 }
 
 const DARWIN: PlatformTerms = {
@@ -63,7 +64,7 @@ const DARWIN: PlatformTerms = {
   preparing: 'macOS is listing your folders, so that they open without a wait.',
   foldersLater: 'Folders load as you open them',
   hasFolder: true,
-  folderArt: true,
+  folderArt: 'finder',
 }
 const WIN32: PlatformTerms = {
   computer: 'PC',
@@ -79,7 +80,7 @@ const WIN32: PlatformTerms = {
     'Sia Storage is adding your folders to File Explorer, so that they open without a wait.',
   foldersLater: 'Folders appear as they are added',
   hasFolder: true,
-  folderArt: false,
+  folderArt: 'explorer',
 }
 const OTHER: PlatformTerms = {
   computer: 'computer',
@@ -93,7 +94,7 @@ const OTHER: PlatformTerms = {
   preparing: 'Your folders are being listed, so that they open without a wait.',
   foldersLater: 'Folders load as you open them',
   hasFolder: false,
-  folderArt: false,
+  folderArt: null,
 }
 
 export function platformTerms(platform: string): PlatformTerms {
