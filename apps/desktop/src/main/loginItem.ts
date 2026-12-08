@@ -19,13 +19,19 @@
  * login item outlast signing out and back in.
  *
  * On Windows the setting is a Run registry entry, which Windows lists under
- * Settings > Apps > Startup. Electron reports no `status` there, only whether
- * the entry exists and whether Windows will run it, so `windowsStatus` reads
- * those as the macOS statuses. Nor does Electron say whether a launch came
- * from that entry, so the entry starts the app with `OPENED_AT_LOGIN_ARG`.
+ * Settings > Apps > Startup. Electron reports no `status` there, so
+ * `windowsStatus` makes one from whether the entry exists, as Electron
+ * reports it, and the value Settings keeps for the entry, read from the
+ * registry, since Electron misreads a missing one. Nor does Electron say
+ * whether a launch came from that entry, so the entry starts the app with
+ * `OPENED_AT_LOGIN_ARG`. An installed app's entry starts Squirrel's launcher
+ * rather than the app, because each version is installed in its own folder
+ * and `process.execPath` moves with every update.
  */
 
+import { execFile } from 'node:child_process'
 import { existsSync, writeFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 import { log } from './log'
 
 /** What the status window shows. `needs-approval` is a login item the user turned off in the system's settings. */
@@ -40,7 +46,7 @@ export const OPENED_AT_LOGIN_ARG = '--opened-at-login'
 type ElectronLoginItems = Pick<Electron.App, 'getLoginItemSettings' | 'setLoginItemSettings'>
 
 export type LoginItemSystem = {
-  status(): SystemStatus
+  status(): Promise<SystemStatus>
   /** Registers or unregisters. Electron reports no result, so the caller reads `status` after. */
   set(on: boolean): void
   /** Opens the system's settings at its list of login items. */
@@ -48,8 +54,8 @@ export type LoginItemSystem = {
 }
 
 export type LoginItem = {
-  status(): LoginItemStatus
-  set(on: boolean): LoginItemStatus
+  status(): Promise<LoginItemStatus>
+  set(on: boolean): Promise<LoginItemStatus>
   /**
    * Turns the login item on once, for a build that defaults to it, when this
    * Mac has an account. `hasAccount` is a daemon round trip, so it is asked
@@ -69,39 +75,100 @@ export function toLoginItemStatus(status: SystemStatus): LoginItemStatus {
 }
 
 /**
- * Windows keeps an entry the user turned off in Settings > Apps > Startup and
- * marks it as not to run, which is what `requires-approval` means on macOS.
- * `openAtLogin` is true only for an entry with the arguments asked about, and
- * `executableWillLaunchAtLogin` for an enabled entry with any arguments.
+ * What the Run entry starts and the value it is written under, which names
+ * its value under `StartupApproved\Run` too. Electron reads the entry back by
+ * the app's AppUserModelID whatever name it was written under, so the name is
+ * that id.
  */
-export function windowsStatus(
-  settings: Pick<Electron.LoginItemSettings, 'openAtLogin' | 'executableWillLaunchAtLogin'>,
-): SystemStatus {
-  if (!settings.openAtLogin) return 'not-registered'
-  return settings.executableWillLaunchAtLogin ? 'enabled' : 'requires-approval'
+export type WindowsLaunch = { path: string; args: string[]; name: string }
+
+/**
+ * The Run entry for an app started by `launcher`. Under Squirrel that is the
+ * launcher at the top of the install, `%LOCALAPPDATA%\<package>\<exe>`,
+ * which stays where it is across updates and starts the newest installed
+ * version with the arguments it was given. Settings > Apps > Startup lists
+ * the entry under the launcher's description, which Squirrel copies from the
+ * app. Anywhere else it is the executable itself.
+ */
+export function windowsLaunch(launcher: string, appUserModelId: string): WindowsLaunch {
+  return { path: launcher, args: [OPENED_AT_LOGIN_ARG], name: appUserModelId }
+}
+
+/**
+ * Settings and Task Manager record a user's choice for a Run entry as a
+ * binary value under `StartupApproved\Run`, whose first byte is even while
+ * the entry is on (02) and odd once it is turned off (03). Nothing writes it
+ * until someone switches the entry there, and Windows runs an entry with no
+ * value, so a missing one is on. Electron's `executableWillLaunchAtLogin`
+ * reads a missing value as off, which would show a login item just turned on
+ * as needing approval.
+ */
+export function windowsStatus(openAtLogin: boolean, approval: Uint8Array | null): SystemStatus {
+  if (!openAtLogin) return 'not-registered'
+  return approval && approval.length > 0 && approval[0]! % 2 === 1 ? 'requires-approval' : 'enabled'
+}
+
+const STARTUP_APPROVED =
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'
+
+/** The bytes of a `REG_BINARY` value as `reg query` prints it, or null when it prints none. */
+export function parseRegBinary(output: string, name: string): Uint8Array | null {
+  for (const line of output.split(/\r?\n/)) {
+    const at = line.indexOf('REG_BINARY')
+    if (at === -1 || line.slice(0, at).trim() !== name) continue
+    const hex = line.slice(at + 'REG_BINARY'.length).trim()
+    if (!/^([0-9a-f]{2})*$/i.test(hex)) return null
+    return Uint8Array.from(hex.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16))
+  }
+  return null
+}
+
+/**
+ * The entry's `StartupApproved\Run` value. Node has no registry API, so it
+ * asks `reg.exe`, which exits 1 for a value that does not exist.
+ */
+export async function readStartupApproval(name: string): Promise<Uint8Array | null> {
+  try {
+    const { stdout } = await promisify(execFile)('reg', ['query', STARTUP_APPROVED, '/v', name], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    })
+    return parseRegBinary(stdout, name)
+  } catch {
+    return null
+  }
 }
 
 /**
  * Electron's login item calls for this platform. On Windows each passes the
- * startup argument, because Electron matches the Run entry on its arguments as
- * well as its path. Setting it also clears a turn-off made in Settings, since
- * Electron's `enabled` option defaults to true.
+ * entry's program and arguments, because Electron matches the Run entry on
+ * both. Setting it names the entry, and also clears a turn-off made in
+ * Settings, since Electron's `enabled` option defaults to true. Windows needs
+ * `windows`, since Electron reports no `status` there.
  */
 export function electronLoginItemSystem(
   platform: NodeJS.Platform,
   electron: ElectronLoginItems,
   openSettings: () => void,
+  windows?: { launch: WindowsLaunch; readApproval: (name: string) => Promise<Uint8Array | null> },
 ): LoginItemSystem {
   if (platform === 'win32') {
-    const args = [OPENED_AT_LOGIN_ARG]
+    if (!windows) throw new Error('The login item on Windows needs its Run entry')
+    const { launch, readApproval } = windows
+    const match = { path: launch.path, args: launch.args }
     return {
-      status: () => windowsStatus(electron.getLoginItemSettings({ args })),
-      set: (on) => electron.setLoginItemSettings({ openAtLogin: on, args }),
+      status: async () =>
+        windowsStatus(
+          electron.getLoginItemSettings(match).openAtLogin,
+          await readApproval(launch.name),
+        ),
+      set: (on) => electron.setLoginItemSettings({ openAtLogin: on, ...match, name: launch.name }),
       openSettings,
     }
   }
   return {
-    status: () => electron.getLoginItemSettings().status,
+    status: async () => electron.getLoginItemSettings().status,
     set: (on) => electron.setLoginItemSettings({ openAtLogin: on }),
     openSettings,
   }
@@ -143,7 +210,7 @@ export function createLoginItem(opts: {
   choiceFile: string
 }): LoginItem {
   const { system, choiceFile } = opts
-  const read = () => toLoginItemStatus(system.status())
+  const read = async () => toLoginItemStatus(await system.status())
 
   const recordChoice = () => {
     try {
@@ -158,10 +225,10 @@ export function createLoginItem(opts: {
   return {
     status: read,
 
-    set(on) {
+    async set(on) {
       system.set(on)
       recordChoice()
-      const status = read()
+      const status = await read()
       // macOS keeps a login item the user turned off in System Settings off
       // until it is allowed there, so that is where the switch sends them.
       if (on && status === 'needs-approval') system.openSettings()
@@ -174,9 +241,12 @@ export function createLoginItem(opts: {
       // Checked again after the daemon answers, so a switch turned off while
       // waiting on it is not turned back on.
       if (!(await hasAccount()) || existsSync(choiceFile)) return
-      if (read() === 'off') system.set(true)
+      const current = await read()
+      // And after the status read, which on Windows waits on reg.exe.
+      if (existsSync(choiceFile)) return
+      if (current === 'off') system.set(true)
       recordChoice()
-      log.info('login_item', 'default_applied', { status: read() })
+      log.info('login_item', 'default_applied', { status: await read() })
     },
   }
 }

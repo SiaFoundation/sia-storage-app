@@ -13,7 +13,7 @@ import { app, dialog, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { registerBridge } from './bridge'
-import { desktopConfig } from './config'
+import { type DesktopConfig, desktopConfig } from './config'
 import { buildVariant, dataDir } from './paths'
 import { Daemon, type DaemonIdentity, type DaemonSpawn, expectedDaemonBuild } from './daemon'
 import { forcedResetPending } from './forcedReset'
@@ -24,8 +24,10 @@ import {
   electronLoginItemSystem,
   enabledByDefault,
   type LoginItem,
+  readStartupApproval,
   relaunchArgs,
   wasOpenedAtLogin,
+  windowsLaunch,
 } from './loginItem'
 import { endpointMarker } from '@siastorage/core/lib/ipcEndpoint'
 import {
@@ -35,9 +37,17 @@ import {
   windowChrome,
 } from './platform'
 import type { StopOptions } from './platform/types'
+import { folderFor, removeFolder } from './platform/win32'
 import { createRemount } from './remount'
 import { call, DaemonStream } from './rpc'
 import { receiveShareRequest } from './share'
+import {
+  removePackageLaterScript,
+  runSquirrelEvent,
+  runToExit,
+  squirrelEvent,
+  squirrelInstall,
+} from './squirrel'
 import { createTray, destroyTray } from './tray'
 import { startUpdates } from './updates'
 import { beginQuit, broadcast, showMainWindow } from './windows'
@@ -50,7 +60,36 @@ import { beginQuit, broadcast, showMainWindow } from './windows'
  */
 const BUNDLED = dirname(app.getAppPath())
 
+const daemonRuntime = (config: DesktopConfig) =>
+  process.env.SIA_DAEMON_RUNTIME ?? join(BUNDLED, config.daemonRuntime ?? 'bun')
+
 const terms = copyTerms()
+
+/** Where Squirrel installed this copy, or null for a copy it did not install. */
+const installed = process.platform === 'win32' ? squirrelInstall(process.execPath) : null
+
+// Notifications are attributed to the Start menu shortcut carrying this id,
+// which Squirrel creates with it, and the login item's Run entry is named by it.
+const appUserModelId = desktopConfig().appUserModelId
+if (process.platform === 'win32' && appUserModelId) app.setAppUserModelId(appUserModelId)
+
+/**
+ * Null on Windows for a build whose packaging named no AppUserModelID, since
+ * Electron reads the Run entry back by that id.
+ */
+function loginItemSystem(settingsUrl: string) {
+  const openSettings = () =>
+    void shell
+      .openExternal(settingsUrl)
+      .catch((e) => log.error('login_item', 'settings_not_opened', { error: e as Error }))
+  if (process.platform !== 'win32')
+    return electronLoginItemSystem(process.platform, app, openSettings)
+  if (!appUserModelId) return null
+  return electronLoginItemSystem(process.platform, app, openSettings, {
+    launch: windowsLaunch(installed?.launcher ?? process.execPath, appUserModelId),
+    readApproval: readStartupApproval,
+  })
+}
 
 /**
  * Null in a run from source, which would register Electron's own binary
@@ -59,20 +98,72 @@ const terms = copyTerms()
  */
 function createAppLoginItem(): LoginItem | null {
   const settingsUrl = loginItemSettingsUrl()
-  if (!app.isPackaged || !settingsUrl) return null
+  const system = settingsUrl && app.isPackaged ? loginItemSystem(settingsUrl) : null
+  if (!system) return null
   return createLoginItem({
-    system: electronLoginItemSystem(
-      process.platform,
-      app,
-      () =>
-        void shell
-          .openExternal(settingsUrl)
-          .catch((e) => log.error('login_item', 'settings_not_opened', { error: e as Error })),
-    ),
+    system,
     enableByDefault: enabledByDefault(buildVariant()),
     choiceFile: join(app.getPath('userData'), 'open-at-login.json'),
   })
 }
+
+/**
+ * Does what Squirrel started this process for, which is never to run the app.
+ * Squirrel has stopped whatever ran from the install before an uninstall
+ * starts this, and the uninstall has the provider remove the File Explorer
+ * folder last, as signing out does.
+ */
+async function handleSquirrelEvent(
+  event: NonNullable<ReturnType<typeof squirrelEvent>>,
+): Promise<void> {
+  if (!installed) {
+    log.error('squirrel', 'not_installed', { event, execPath: process.execPath })
+    return
+  }
+  const config = desktopConfig()
+  const settingsUrl = loginItemSettingsUrl()
+  await runSquirrelEvent(event, installed, {
+    update: (args) => runToExit(installed.updateExe, args),
+    removeLoginItem: () => {
+      if (settingsUrl) loginItemSystem(settingsUrl)?.set(false)
+    },
+    removeFolder: () =>
+      removeFolder(
+        {
+          shellSocket: createPlatformIntegration().shellPaths(config).shellSocket,
+          runtime: daemonRuntime(config),
+          domainId: config.domainId,
+          displayName: config.displayName,
+        },
+        Math.max(MIN_REMOVE_MS, UNINSTALL_DEADLINE_MS - process.uptime() * 1000),
+      ),
+    removePackageLater: async () => {
+      // SIA_DATA_DIR set for the uninstall can name a folder holding more
+      // than the library, so that one is kept.
+      const folder = folderFor(config)
+      const script = removePackageLaterScript(installed.root, {
+        alsoRemove: [app.getPath('userData')],
+        removeIfEmpty: [folder],
+        library: process.env.SIA_DATA_DIR ? undefined : { path: dataDir(), folder },
+      })
+      if (script) await powershell(script)
+    },
+  })
+}
+
+const powershell = (script: string) =>
+  runToExit('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
+
+/**
+ * Squirrel kills the uninstall run 10 seconds after starting it, and a run it
+ * kills leaves the provider it started running from the package folder. So
+ * the folder's removal ends a second before that, counted from this process's
+ * start, which Electron's own startup and the steps before it have used part
+ * of. A removal cut short leaves its record in the folder, which a later
+ * install's provider goes on from.
+ */
+const UNINSTALL_DEADLINE_MS = 9_000
+const MIN_REMOVE_MS = 1_000
 
 // Sim drives the windows over Chromium's debugging port. It is read from the
 // environment, not a launch argument, because the daemon reopens a closed app
@@ -106,8 +197,14 @@ async function confirmRestartDaemon(running: DaemonIdentity | null): Promise<boo
   return response === 0
 }
 
-// A second copy would fight the first for the daemon and the tray.
-if (!app.requestSingleInstanceLock()) {
+const squirrel = process.platform === 'win32' ? squirrelEvent(process.argv) : null
+
+if (squirrel) {
+  void handleSquirrelEvent(squirrel)
+    .catch((e) => log.error('squirrel', 'event_failed', { event: squirrel, error: e as Error }))
+    .finally(() => app.exit(0))
+} else if (!app.requestSingleInstanceLock()) {
+  // A second copy would fight the first for the daemon and the tray.
   app.quit()
 } else {
   const platform = createPlatformIntegration()
@@ -296,7 +393,7 @@ if (!app.requestSingleInstanceLock()) {
       startUpdates(config, (state) => broadcast('update', state))
       const { shellSocket, handoffDir } = platform.shellPaths(config)
       spawn = {
-        runtime: process.env.SIA_DAEMON_RUNTIME ?? join(BUNDLED, config.daemonRuntime ?? 'bun'),
+        runtime: daemonRuntime(config),
         script: process.env.SIA_DAEMON_SCRIPT ?? join(BUNDLED, 'daemon.js'),
         shellSocket,
         handoffDir,

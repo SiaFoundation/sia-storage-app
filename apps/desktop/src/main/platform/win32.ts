@@ -63,7 +63,8 @@ const shellPaths = () => ({
 })
 
 /** In the user's profile folder. File Explorer's navigation pane lists it under the name it is registered with. */
-const folderFor = (config: ShellConfig) => join(homedir(), config.displayName)
+export const folderFor = (config: Pick<ShellConfig, 'displayName'>) =>
+  join(homedir(), config.displayName)
 
 /** Starts the provider in one of its modes, with its errors going to its log. */
 function runProvider(config: ShellConfig, mode: 'serve' | 'remove', args: string[]): ChildProcess {
@@ -119,7 +120,7 @@ function killTree(child: ChildProcess): void {
  * program has a file in it open, which the next `remove` or `serve` goes on
  * with.
  */
-async function removeFolder(
+export async function removeFolder(
   config: ShellConfig,
   timeoutMs: number,
 ): Promise<'done' | 'pending' | 'failed'> {

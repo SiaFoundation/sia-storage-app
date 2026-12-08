@@ -8,6 +8,10 @@
  * ships as `<app name> Sync.exe`, with the SDK's native addon and the C shim
  * the provider compiles at startup.
  *
+ * `makeInstaller` wraps the folder in a Squirrel.Windows installer: Setup.exe,
+ * which installs per user under `%LOCALAPPDATA%`, and the full package and
+ * release list an installed app can later update from.
+ *
  * x64 only, because the SDK publishes no win32-arm64 addon. Windows on ARM
  * runs the x64 build under emulation. It runs on Windows only: Electron's
  * Windows build and the x64 Bun that ships come from the machine building it,
@@ -28,8 +32,10 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { convertVersion, createWindowsInstaller } from 'electron-winstaller'
 import { APP_VERSION, buildDaemon, daemonBuildId, daemonRuntimeName } from './darwin'
 import { type WindowsIdentity, windowsIdentity } from './env'
+import { azureSigner, type Signer, signFolder } from './windowsSign'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = join(root, '..', '..')
@@ -41,6 +47,45 @@ const PUBLISHER = 'The Sia Foundation'
 /** The app's executable: `Sia Storage Beta` runs as `SiaStorageBeta.exe`, as its macOS executable is named. */
 export function windowsExecutableName(appName: string): string {
   return `${appName.replace(/\s+/g, '')}.exe`
+}
+
+/**
+ * The Squirrel package id, which names the install folder under
+ * `%LOCALAPPDATA%`, the package file and the AppUserModelID. NuGet allows no
+ * spaces in it. Squirrel takes a process as its package's when the process's
+ * path starts with `%LOCALAPPDATA%\<id>`, with no separator after it, and
+ * kills those on every install and uninstall. So no id may begin another:
+ * `SiaStorage` would take the beta's processes in `SiaStorageBeta`, and the
+ * `App` suffix keeps the four contexts apart.
+ */
+export function squirrelPackageName(appName: string): string {
+  return `${appName.replace(/\s+/g, '')}App`
+}
+
+/**
+ * The AppUserModelID Squirrel gives the Start menu shortcut it creates,
+ * `com.squirrel.<package>.<executable without .exe>`. The app sets the same
+ * one, so Windows attributes its notifications to that shortcut.
+ */
+export function windowsAppUserModelId(appName: string): string {
+  const exe = windowsExecutableName(appName).replace(/\.exe$/, '')
+  return `com.squirrel.${squirrelPackageName(appName)}.${exe}`
+}
+
+/**
+ * The files a release attaches for one Windows app. Setup.exe and the release
+ * list carry the app's name and version as the macOS files do, so the beta
+ * and the shipping app attached to one stable release keep apart. The package
+ * keeps the name Squirrel gives it, `<package>-<version>-full.nupkg` with the
+ * version NuGet allows, because the release list names it.
+ */
+export function windowsReleaseFiles(appName: string, version: string) {
+  const base = `${appName.replace(/\s+/g, '-')}-${version}-${WINDOWS_ARCH}`
+  return {
+    setup: `${base}-setup.exe`,
+    releases: `${base}-RELEASES`,
+    nupkg: `${squirrelPackageName(appName)}-${convertVersion(version)}-full.nupkg`,
+  }
 }
 
 /**
@@ -88,6 +133,7 @@ export function windowsConfig(identity: WindowsIdentity, daemonBuild: string) {
     daemonBuild,
     daemonRuntime: windowsRuntimeName(identity.appName),
     provider: 'provider.js',
+    appUserModelId: windowsAppUserModelId(identity.appName),
   }
 }
 
@@ -129,6 +175,8 @@ export type WindowsBuildOptions = {
   version?: string
   /** The CI run number, the last part of the file version, so two builds of one tag differ. */
   buildNumber?: string
+  /** Signs each executable, DLL and addon once the folder is assembled. */
+  sign?: Signer | null
 }
 
 export type WindowsBuildResult = {
@@ -211,8 +259,125 @@ export async function buildWindows(
     description: daemonRuntimeName(identity.appName),
     productName: identity.appName,
   })
+  // After stamping, which rewrites both executables and would void a signature.
+  if (options.sign) await signFolder(appDir, options.sign)
 
   return { appDir, executable, version }
+}
+
+/** The files a release attaches for one Windows app. */
+export type WindowsInstaller = {
+  setup: string
+  nupkg: string
+  releases: string
+}
+
+/**
+ * Packs the app folder with Squirrel. The package carries no deltas, since a
+ * delta needs the previous release's package on this machine. electron-winstaller
+ * reads defaults from the app's package.json, and every field it would take
+ * from there is given here instead.
+ */
+export async function makeInstaller(
+  identity: WindowsIdentity,
+  build: WindowsBuildResult,
+  options: {
+    /**
+     * A vendor folder from `squirrelSigningVendor`, for Squirrel to sign the
+     * executables it makes, Setup.exe among them, with. Unsigned without one.
+     */
+    signingVendor?: string | null
+    /** Squirrel's packer, which runs only on Windows. Tests stand in for it. */
+    pack?: typeof createWindowsInstaller
+    outDir?: string
+  } = {},
+): Promise<WindowsInstaller> {
+  const { signingVendor, pack = createWindowsInstaller } = options
+  const files = windowsReleaseFiles(identity.appName, build.version)
+  const out = options.outDir ?? join(root, 'dist', 'win32', `${identity.appName} installer`)
+  rmSync(out, { recursive: true, force: true })
+  const icon = windowsAppIcon(identity.appBundleId)
+  await pack({
+    appDirectory: build.appDir,
+    outputDirectory: out,
+    name: squirrelPackageName(identity.appName),
+    exe: windowsExecutableName(identity.appName),
+    title: identity.appName,
+    description: identity.appName,
+    authors: PUBLISHER,
+    owners: PUBLISHER,
+    version: build.version,
+    setupExe: files.setup,
+    setupIcon: join(root, 'assets', 'icons', icon),
+    // Settings > Apps fetches the icon from a URL when the app is installed,
+    // and shows Electron's otherwise.
+    iconUrl: `https://raw.githubusercontent.com/SiaFoundation/sia-storage-app/main/apps/desktop/assets/icons/${icon}`,
+    noMsi: true,
+    noDelta: true,
+    ...(signingVendor
+      ? { vendorDirectory: signingVendor, signWithParams: SQUIRREL_SIGN_PARAMS }
+      : {}),
+  })
+  const setup = join(out, files.setup)
+  const nupkg = join(out, files.nupkg)
+  const releases = join(out, files.releases)
+  for (const file of [setup, nupkg, join(out, 'RELEASES')]) {
+    if (!existsSync(file)) throw new Error(`Squirrel wrote no ${file}`)
+  }
+  renameSync(join(out, 'RELEASES'), releases)
+  return { setup, nupkg, releases }
+}
+
+/**
+ * The Windows half of `release.ts`: the app folder and its installer, signed
+ * when the environment names the certificate.
+ */
+export async function windowsRelease(input: {
+  context: string
+  version: string
+  buildNumber?: string
+  environment: Record<string, string | undefined>
+}): Promise<WindowsInstaller> {
+  const identity = windowsIdentity(input.context, input.environment)
+  // Read before the build, so a partial set of signing variables fails in seconds.
+  const sign = azureSigner(input.environment)
+  console.log(sign ? 'Signing with the Azure Key Vault certificate.' : 'Building unsigned.')
+  const build = await buildWindows(identity, {
+    version: input.version,
+    buildNumber: input.buildNumber,
+    sign,
+  })
+  console.log('Packing the installer…')
+  const signingVendor = sign ? await squirrelSigningVendor() : null
+  return makeInstaller(identity, build, { signingVendor })
+}
+
+/**
+ * Squirrel passes this to signtool.exe ahead of each file. The signtool
+ * `squirrelSigningVendor` writes ignores it, and Squirrel signs only when
+ * it is set.
+ */
+const SQUIRREL_SIGN_PARAMS = '/azure-key-vault'
+
+/**
+ * A copy of electron-winstaller's vendor folder, where Squirrel's packer runs
+ * from and finds signtool.exe, with `squirrelSigntool.ts` compiled in as
+ * signtool.exe. Without it Squirrel's Update.exe and the launcher the Start
+ * menu shortcut and the login item start stay unsigned, and on a PC with
+ * Smart App Control on, Windows can block them.
+ */
+async function squirrelSigningVendor(): Promise<string> {
+  const vendor = join(root, 'dist', 'win32', 'squirrel-vendor')
+  rmSync(vendor, { recursive: true, force: true })
+  cpSync(join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor'), vendor, {
+    recursive: true,
+  })
+  const signtool = join(vendor, 'signtool.exe')
+  rmSync(signtool)
+  await $`${process.execPath} build --compile ${join(root, 'build', 'squirrelSigntool.ts')} --outfile ${signtool}`.cwd(
+    root,
+  )
+  return vendor
 }
 
 /**
@@ -244,7 +409,6 @@ async function stamp(
     productName: string
   },
 ): Promise<void> {
-  const rcedit = join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor', 'rcedit.exe')
   const strings: Record<string, string> = {
     FileDescription: values.description,
     ProductName: values.productName,
@@ -253,6 +417,7 @@ async function stamp(
     OriginalFilename: basename(executable),
     InternalName: values.description,
   }
+  const rcedit = join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor', 'rcedit.exe')
   const args = [
     executable,
     '--set-icon',
@@ -267,7 +432,10 @@ async function stamp(
 }
 
 if (import.meta.main) {
-  const context = process.argv[2] ?? process.env.SIA_CONTEXT ?? 'dev'
-  const result = await buildWindows(windowsIdentity(context))
-  console.log(result.appDir)
+  const installer = await windowsRelease({
+    context: process.argv[2] ?? process.env.SIA_CONTEXT ?? 'dev',
+    version: APP_VERSION,
+    environment: process.env,
+  })
+  console.log(`\nInstaller: ${installer.setup}`)
 }
