@@ -840,6 +840,75 @@ $file.Close()`,
     }
   }
 
+  /**
+   * Saves a file in the folder twice in place, as a program does, each time
+   * with new random bytes of the file's size and its modified time set back
+   * through the program's own handle, so that only the bytes tell the saves
+   * apart. The second save starts once the provider has a copy of the first
+   * in the handoff folder, so it lands while the first is being sent. A
+   * write the copy blocks is tried again until the copy is done. Returns the
+   * SHA-256 of each save's bytes.
+   */
+  async saveTwiceWhileSending(path: string): Promise<{ first: string; second: string }> {
+    const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
+      '/exec',
+      {
+        command: [
+          'powershell.exe',
+          '-NoProfile',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'
+Add-Type -Namespace SimSave -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr created, IntPtr accessed, ref long written);'
+$path = $env:SIM_FILE
+$size = (Get-Item -LiteralPath $path).Length
+$time = (Get-Item -LiteralPath $path).LastWriteTimeUtc.ToFileTimeUtc()
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$sha = [Security.Cryptography.SHA256]::Create()
+$saves = 1..2 | ForEach-Object {
+  $bytes = New-Object byte[] $size
+  $rng.GetBytes($bytes)
+  @{ bytes = $bytes; hash = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLower() }
+}
+function Save($bytes) {
+  $deadline = (Get-Date).AddSeconds(30)
+  while ($true) {
+    try { $file = [IO.File]::Open($path, 'Open', 'Write', 'ReadWrite'); break }
+    catch [IO.IOException] { if ((Get-Date) -gt $deadline) { throw } }
+  }
+  try {
+    $file.Write($bytes, 0, $size)
+    $file.Flush()
+    $written = $time
+    if (-not [SimSave.Native]::SetFileTime($file.SafeFileHandle, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$written)) { throw 'SetFileTime failed' }
+  } finally { $file.Close() }
+}
+# Windows tells the provider at once when the file closes, so the copy can
+# be made before Save returns, and the watcher's events are queued from
+# before the first save.
+$watcher = New-Object IO.FileSystemWatcher $env:SIM_HANDOFF
+Register-ObjectEvent $watcher Created -SourceIdentifier copied | Out-Null
+$watcher.EnableRaisingEvents = $true
+Save $saves[0].bytes
+if (-not (Wait-Event -SourceIdentifier copied -Timeout 60)) { throw 'The provider made no copy of the first save within a minute' }
+Save $saves[1].bytes
+$first = $saves[0].hash
+$second = $saves[1].hash
+"$first $second"`,
+        ],
+        env: { SIM_FILE: this.explorerPath(path), SIM_HANDOFF: `${this.dataDir}\\handoff` },
+        timeoutMs: 150_000,
+      },
+      160_000,
+    )
+    const [first, second] = out.stdout.trim().split(' ')
+    if (out.exitCode !== 0 || !second) {
+      throw new Error(
+        `Saving ${path} twice on ${this.name} failed: ${out.stderr.trim() || out.stdout}`,
+      )
+    }
+    return { first, second }
+  }
+
   /** What File Explorer shows for each file, read through the agent in one call. */
   async explorerStates(paths: string[]): Promise<ExplorerState[]> {
     const { states } = await this.host.agent<{

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import {
   existsSync,
@@ -18,15 +19,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ProviderItem } from '@siastorage/core/types'
 import { Callback, type CloudEvent, type CloudFiles } from './cloudFiles'
-import { createFolder, prune } from './folder'
+import { createFolder, prune, signature } from './folder'
 
 /*
  * The folder's logic against a real directory, with Windows stood in for.
  * `fakeCloud` keeps what Cloud Files keeps for a file, by file number, so a
  * rename keeps a placeholder and a file written in its place is a plain one,
  * as on Windows. A placeholder has its full size and its own time from the
- * start, and fetching its bytes changes neither, also as on Windows.
- * `daemon` answers `app.provider` and records each call.
+ * start, and fetching its bytes changes neither, also as on Windows. A
+ * file's USN moves as NTFS moves it: for a change to its placeholder or a
+ * pin, for a program's first write since the file's last close record, and
+ * for that program's close. A program's later writes through the same open
+ * file move it only once a close record was written in between, as taking
+ * the USN does. An update or convert given a USN other than the file's is
+ * not made. `daemon` answers `app.provider` and records each call.
  */
 
 type Held = {
@@ -41,6 +47,26 @@ function fakeCloud() {
   const held = new Map<bigint, Held>()
   const of = (path: string) =>
     existsSync(path) ? held.get(statSync(path, { bigint: true }).ino) : undefined
+  const ino = (path: string) => statSync(path, { bigint: true }).ino
+  /** Each file's USN by file number, 0 until it changes. */
+  const usns = new Map<bigint, bigint>()
+  /** Files a program wrote to since their last close record. */
+  const unclosed = new Set<bigint>()
+  /** Set to have every USN fail, as on a volume whose change journal is off. */
+  const journal = { off: false }
+  const usnOf = (path: string) =>
+    existsSync(path) && !journal.off ? (usns.get(ino(path)) ?? 0n) : null
+  /** A record in the change journal for the file, which moves its USN. */
+  const record = (path: string) => void usns.set(ino(path), (usns.get(ino(path)) ?? 0n) + 1n)
+  /** A program's write, which NTFS records only once until the file's next close record. */
+  const programWrote = (path: string) => {
+    if (!unclosed.has(ino(path))) record(path)
+    unclosed.add(ino(path))
+  }
+  /** A program closing the file, recorded where it wrote since the last close record. */
+  const programClosed = (path: string) => {
+    if (unclosed.delete(ino(path))) record(path)
+  }
   /** Files a program has open, which cannot be dehydrated. */
   const open = new Set<string>()
   const hydrations: string[] = []
@@ -65,8 +91,9 @@ function fakeCloud() {
       })
       return true
     },
-    convert(path, identity, inSync) {
+    convert(path, identity, inSync, expected) {
       if (of(path)) throw new Error('Already a placeholder')
+      if (expected != null && expected !== usnOf(path)) return false
       held.set(statSync(path, { bigint: true }).ino, {
         identity,
         inSync,
@@ -74,10 +101,13 @@ function fakeCloud() {
         pinned: false,
         unpinned: false,
       })
+      record(path)
+      return true
     },
-    update(path, placeholder, dehydrate = false, verify = false) {
+    update(path, placeholder, dehydrate = false, verify = false, expected) {
       const file = of(path)
       if (!file || (dehydrate && open.has(path)) || (verify && !file.inSync)) return false
+      if (expected != null && expected !== usnOf(path)) return false
       if (dehydrate && file.pinned) throw new Error('The file is pinned')
       if (dehydrate && !file.inSync) throw new Error('The file is not in sync')
       Object.assign(file, { identity: placeholder.identity, inSync: placeholder.inSync })
@@ -85,6 +115,7 @@ function fakeCloud() {
         file.hydrated = false
         fill(path, new Uint8Array(placeholder.size), placeholder.modifiedAt)
       }
+      record(path)
       return true
     },
     dehydrate(path) {
@@ -92,9 +123,17 @@ function fakeCloud() {
       if (!file || open.has(path)) return 'busy'
       if (file.pinned || !file.inSync) return 'refused'
       file.hydrated = false
+      record(path)
       return 'done'
     },
     hydrate: (path) => void hydrations.push(path),
+    usn(path) {
+      if (usnOf(path) === null) return null
+      // Taken by writing a close record.
+      unclosed.delete(ino(path))
+      record(path)
+      return usnOf(path)
+    },
     transfer(fetch, data, offset) {
       const [path, file] = [...paths()].find(([, f]) => f.identity === fetch.identity) ?? []
       if (!path || !file) throw new Error('No such placeholder')
@@ -119,7 +158,10 @@ function fakeCloud() {
     },
     pin(path, pinned) {
       const file = of(path)
-      if (file) Object.assign(file, { pinned, unpinned: false })
+      if (file) {
+        Object.assign(file, { pinned, unpinned: false })
+        record(path)
+      }
       return file !== undefined
     },
     disconnect() {},
@@ -133,8 +175,23 @@ function fakeCloud() {
       if (statSync(path).isDirectory()) yield* paths(path)
     }
   }
-  return { cloud, of, open, hydrations, failed, at: (dir: string) => void (root = dir) }
+  return {
+    cloud,
+    of,
+    open,
+    hydrations,
+    failed,
+    record,
+    programWrote,
+    programClosed,
+    journal,
+    at: (dir: string) => void (root = dir),
+  }
 }
+
+/** The content version the daemon names bytes by. */
+const versionOf = (bytes: string | Uint8Array) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 
 function item(id: string, name: string, over: Partial<ProviderItem> = {}): ProviderItem {
   return {
@@ -186,8 +243,16 @@ describe('the File Explorer folder', () => {
   let whileCreating: (() => void) | undefined
   /** The item the daemon merges a renamed file into, when it does. */
   let mergedInto: string | undefined
+  /** The content version of the file a rename is merged into, where not `v1`. */
+  let mergedVersion: string | undefined
   /** The version that replaced a file's base, for the daemon to answer a write of the base's bytes as stale. */
   let staleOver: string | undefined
+  /** Has the daemon answer bytes that are the stored version, unedited, with that version uploaded, as it does for a rewrite that changed nothing. */
+  let unchangedIsUploaded = false
+  /** Has the daemon name each version it takes by its hash, as the real one does, uploaded or not. */
+  let hashed: { uploaded: boolean } | undefined
+  /** Runs while the daemon is taking a save, before it answers. */
+  let whileWriting: (() => void) | undefined
   /** The id the daemon gives the next file sent as new, where it is a new version of an item at that name. */
   let createdAs: string | undefined
   /** The content version of each file in the library's trash by id, with the files a folder took there. */
@@ -242,6 +307,7 @@ describe('the File Explorer folder', () => {
     if (fails.has(method)) throw new Error(`${method} failed`)
     if (method === 'fetchRange') await whileFetching?.()
     if (method === 'create') whileCreating?.()
+    if (method === 'write') whileWriting?.()
     const answer = (): unknown => {
       switch (method) {
         case 'list':
@@ -263,7 +329,11 @@ describe('the File Explorer folder', () => {
           if (staleOver && bytes.equals(stored.get(id) ?? Buffer.alloc(0))) {
             return { ...item(id, 'a.txt', { contentVersion: staleOver }), stale: true }
           }
+          if (unchangedIsUploaded && bytes.equals(stored.get(id) ?? Buffer.alloc(0))) {
+            return item(id, 'a.txt')
+          }
           stored.set(id, bytes)
+          if (hashed) return item(id, 'a.txt', { contentVersion: versionOf(bytes), ...hashed })
           return item(id, 'saved', {
             uploaded: false,
             contentVersion: `saved-${called('write').length}`,
@@ -273,7 +343,10 @@ describe('the File Explorer folder', () => {
           const [id, parentId, name] = args as [string, string | null, string]
           // The next list has it where it went.
           library = library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
-          return item(mergedInto ?? id, name, { parentId })
+          return item(mergedInto ?? id, name, {
+            parentId,
+            ...(mergedVersion && { contentVersion: mergedVersion }),
+          })
         }
         case 'fetchRange': {
           const [id, dest, offset, length] = args as [string, string, number, number]
@@ -348,10 +421,30 @@ describe('the File Explorer folder', () => {
 
   /** Writes to a file in the folder as a program does. Windows marks a placeholder written to as not in sync. */
   function write(rel: string, text: string): void {
+    writeHeldOpen(rel, text)
+    windows.programClosed(abs(rel))
+  }
+
+  /** Writes to a file as `write` does, through a program that keeps it open until `windows.programClosed`. */
+  function writeHeldOpen(rel: string, text: string): void {
     writeFileSync(abs(rel), text)
+    windows.programWrote(abs(rel))
     const file = windows.of(abs(rel))
     if (file) file.inSync = false
   }
+
+  /** Has `save` keep the file's size and time, so that its signature does not change. */
+  const keepingSignature =
+    (save: (rel: string, text: string) => void) => (rel: string, text: string) => {
+      const before = signature(abs(rel))
+      const { atime, mtime } = statSync(abs(rel))
+      save(rel, text)
+      utimesSync(abs(rel), atime, mtime)
+      if (signature(abs(rel)) !== before) throw new Error('The write changed the signature')
+    }
+
+  /** Writes to a file as `write` does, keeping its size and time, so that its signature does not change. */
+  const writeKeepingSignature = keepingSignature(write)
 
   const changesOf = (items: ProviderItem[], deletedIds: string[] = []) => ({
     items,
@@ -423,14 +516,32 @@ describe('the File Explorer folder', () => {
       inSync,
     })
 
-  /** Makes Windows' next update of a placeholder run just after a program saves `text` to `a.txt`. */
-  function saveDuringUpdate(text: string): void {
+  /**
+   * Makes Windows' next update of a placeholder run just after a program
+   * saves `text` to `rel`, with `save`, which `writeKeepingSignature` can be.
+   */
+  function saveDuringUpdate(text: string, rel = 'a.txt', save = write): void {
     const update = windows.cloud.update
     spyOn(windows.cloud, 'update').mockImplementationOnce((...args) => {
-      write('a.txt', text)
+      save(rel, text)
       return update(...args)
     })
   }
+
+  /** Runs each of `acts`, in order, just before one of Windows' next updates of a placeholder. */
+  function beforeUpdates(...acts: ((path: string) => void)[]): void {
+    const update = windows.cloud.update
+    const spy = spyOn(windows.cloud, 'update')
+    for (const act of acts) {
+      spy.mockImplementationOnce((path, ...rest) => {
+        act(path)
+        return update(path, ...rest)
+      })
+    }
+  }
+
+  /** What moves a file's USN and leaves its bytes as they are, as a pin does. */
+  const moveUsn = (path: string) => windows.record(path)
 
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'windows-folder-'))
@@ -448,13 +559,21 @@ describe('the File Explorer folder', () => {
     whileFetching = undefined
     whileCreating = undefined
     mergedInto = undefined
+    mergedVersion = undefined
     staleOver = undefined
+    unchangedIsUploaded = false
+    hashed = undefined
+    whileWriting = undefined
     createdAs = undefined
     inTrash = new Map()
     trashedAs = new Map()
   })
 
-  afterEach(() => rmSync(base, { recursive: true, force: true }))
+  afterEach(async () => {
+    // An examine a test left queued would otherwise run into the next test's calls.
+    await folder?.examine('nothing here').catch(() => {})
+    rmSync(base, { recursive: true, force: true })
+  })
 
   describe('showing the library', () => {
     it('makes each listed item a placeholder with no bytes, a folder before the file in it', async () => {
@@ -787,6 +906,235 @@ describe('the File Explorer folder', () => {
 
       expect(windows.of(abs('a.txt'))?.inSync).toBe(false)
       expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved as it uploaded')
+      // The watch sees the save.
+      await folder.examine('a.txt')
+      expect(stored.get('a')?.toString()).toBe('saved as it uploaded')
+    })
+
+    it('sends a save that kept its signature, made in the instant its uploaded version is marked in sync', async () => {
+      await start([item('a', 'a.txt', { uploaded: false })])
+      await read('a', 'a.txt', 'old!')
+      saveDuringUpdate('new!', 'a.txt', writeKeepingSignature)
+      calls.length = 0
+
+      await folder.changes(changesOf([item('a', 'a.txt')]))
+      expect(windows.of(abs('a.txt'))?.inSync).toBe(false)
+      // The watch sees the save.
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1'])
+      expect(stored.get('a')?.toString()).toBe('new!')
+    })
+
+    it('sends a save that kept its signature, made as a rewrite the daemon answers as uploaded is marked in sync', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      unchangedIsUploaded = true
+      write('a.txt', 'old!')
+      // To the second, as the fake's own writes leave it, so a write that keeps it can.
+      utimesSync(abs('a.txt'), 1_700_000_000, 1_700_000_000)
+      saveDuringUpdate('new!', 'a.txt', writeKeepingSignature)
+      calls.length = 0
+
+      await event(Callback.closed, 'a', 'a.txt')
+      await folder.examine('a.txt')
+      await settled()
+
+      expect(windows.of(abs('a.txt'))?.inSync).toBe(false)
+      expect(stored.get('a')?.toString()).toBe('new!')
+    })
+
+    it('marks a save in sync without sending it again, when the file is pinned while its bytes are sent', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      hashed = { uploaded: true }
+      write('a.txt', 'new!')
+      whileWriting = () => windows.cloud.pin(abs('a.txt'), true)
+      calls.length = 0
+
+      await folder.examine('a.txt')
+      await settled()
+
+      expect(told()).toEqual(['write a over v1'])
+      expect(windows.of(abs('a.txt'))).toMatchObject({
+        identity: `a\n${versionOf('new!')}`,
+        inSync: true,
+      })
+    })
+
+    it('sends a save once and stops trying to mark it while its USN moves before each mark and its bytes stay the same, then marks it at its next change', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      hashed = { uploaded: true }
+      write('a.txt', 'new!')
+      beforeUpdates(moveUsn, moveUsn, moveUsn)
+      calls.length = 0
+
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1'])
+      const held = windows.of(abs('a.txt'))
+      expect(held?.inSync).toBe(false)
+      // Naming its bytes as the daemon's, so that it is not taken for a save.
+      expect(held?.identity.split('\n').slice(0, 3)).toEqual([
+        'a',
+        versionOf('new!'),
+        signature(abs('a.txt')),
+      ])
+
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1'])
+      expect(windows.of(abs('a.txt'))).toMatchObject({
+        identity: `a\n${versionOf('new!')}`,
+        inSync: true,
+      })
+    })
+
+    it('sends a save made after the marks were refused at the examine of that save', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      hashed = { uploaded: true }
+      write('a.txt', 'one!')
+      beforeUpdates(moveUsn, moveUsn, moveUsn)
+      await folder.examine('a.txt')
+      calls.length = 0
+
+      write('a.txt', 'two!')
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual([`write a over ${versionOf('one!')}`])
+      expect(stored.get('a')?.toString()).toBe('two!')
+    })
+
+    it.each([
+      { name: 'before the last mark', at: 2 },
+      { name: 'before the write that leaves it out of sync once the marks are refused', at: 3 },
+    ])(
+      'sends a save that kept its signature, made after the bytes were last compared and $name',
+      async ({ at }) => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        hashed = { uploaded: true }
+        write('a.txt', 'one!')
+        // To the second, as the fake's own writes leave it, so a write that keeps it can.
+        utimesSync(abs('a.txt'), 1_700_000_000, 1_700_000_000)
+        const acts = [moveUsn, moveUsn, moveUsn, () => {}]
+        acts[at] = () => writeKeepingSignature('a.txt', 'two!')
+        beforeUpdates(...acts)
+        calls.length = 0
+
+        await folder.examine('a.txt')
+        // The watch sees the save.
+        await folder.examine('a.txt')
+
+        expect(told()).toEqual(['write a over v1', `write a over ${versionOf('one!')}`])
+        expect(stored.get('a')?.toString()).toBe('two!')
+      },
+    )
+
+    it('leaves a save made while the one before it is sent to the next change, rather than sending it straight after', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      hashed = { uploaded: true }
+      write('a.txt', 'one!')
+      whileWriting = () => {
+        whileWriting = undefined
+        write('a.txt', 'two!')
+      }
+      calls.length = 0
+
+      await folder.examine('a.txt')
+      await settled()
+
+      // A program that keeps writing would otherwise have each write sent as it lands.
+      expect(told()).toEqual(['write a over v1'])
+      expect(windows.of(abs('a.txt'))?.inSync).toBe(false)
+
+      // The watch sees the save once the file has been quiet.
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1', `write a over ${versionOf('one!')}`])
+      expect(stored.get('a')?.toString()).toBe('two!')
+    })
+
+    it('takes no USN of a file in sync, or of one whose version has not uploaded, when the library lists it', async () => {
+      await start([item('a', 'a.txt'), item('b', 'b.txt', { uploaded: false }), item('c', 'c.txt')])
+      await read('a', 'a.txt', 'aaa!')
+      await read('b', 'b.txt', 'bbb!')
+      await read('c', 'c.txt', 'ccc!')
+      const usn = spyOn(windows.cloud, 'usn')
+
+      await folder.changes(
+        changesOf([
+          item('a', 'a.txt'),
+          item('b', 'b.txt', { uploaded: false }),
+          item('c', 'c.txt', { contentVersion: 'v2' }),
+        ]),
+      )
+
+      expect(usn).not.toHaveBeenCalled()
+      expect(windows.of(abs('c.txt'))).toMatchObject({ identity: 'c\nv2', hydrated: false })
+    })
+
+    it.each([
+      { name: 'uploaded', uploaded: true },
+      { name: 'not uploaded yet', uploaded: false },
+    ])(
+      'sends a save that kept its signature, made through a file a program holds open while its previous save is sent and the daemon answers it $name',
+      async ({ uploaded }) => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        hashed = { uploaded }
+        writeHeldOpen('a.txt', 'one!')
+        // To the second, as the fake's own writes leave it, so a write that keeps it can.
+        utimesSync(abs('a.txt'), 1_700_000_000, 1_700_000_000)
+        whileWriting = () => {
+          whileWriting = undefined
+          keepingSignature(writeHeldOpen)('a.txt', 'two!')
+        }
+        calls.length = 0
+
+        await folder.examine('a.txt')
+        await settled()
+        windows.programClosed(abs('a.txt'))
+        await folder.examine('a.txt')
+        await settled()
+
+        expect(told()).toEqual(['write a over v1', `write a over ${versionOf('one!')}`])
+        expect(stored.get('a')?.toString()).toBe('two!')
+        expect(windows.of(abs('a.txt'))?.identity.split('\n')[1]).toBe(versionOf('two!'))
+      },
+    )
+
+    it('marks an uploaded version in sync where Windows gives no USN', async () => {
+      await start([item('a', 'a.txt', { uploaded: false })])
+      await read('a', 'a.txt', 'old!')
+      windows.journal.off = true
+
+      await folder.changes(changesOf([item('a', 'a.txt')]))
+
+      expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv1', inSync: true })
+    })
+
+    it('marks an uploaded version in sync without sending the file, when its USN moved since its bytes were checked but they did not change', async () => {
+      await start([item('a', 'a.txt', { uploaded: false, contentVersion: versionOf('old!') })])
+      await read('a', 'a.txt', 'old!')
+      const update = windows.cloud.update
+      spyOn(windows.cloud, 'update').mockImplementationOnce((path, ...rest) => {
+        windows.cloud.pin(path, false)
+        return update(path, ...rest)
+      })
+      calls.length = 0
+
+      await folder.changes(changesOf([item('a', 'a.txt', { contentVersion: versionOf('old!') })]))
+      await settled()
+
+      expect(told()).toEqual([])
+      expect(windows.of(abs('a.txt'))).toMatchObject({
+        identity: `a\n${versionOf('old!')}`,
+        inSync: true,
+      })
     })
 
     it('leaves out of sync a file written to in place with its size and time kept', async () => {
@@ -1353,8 +1701,12 @@ describe('the File Explorer folder', () => {
       arrive?: () => Promise<void>
       /** Runs once the version has arrived, before the checks. */
       then?: () => Promise<unknown>
-      /** `newer` when the file takes the version, `kept` when it keeps the identity it had. */
-      takes: 'newer' | 'kept'
+      /**
+       * `newer` when the file takes the version, `kept` when it keeps the
+       * identity it had, and `saved` when it keeps its version and names no
+       * signature, so that it reads as a save.
+       */
+      takes: 'newer' | 'kept' | 'saved'
       state?: Partial<Held>
       bytes?: string
       fetched?: true
@@ -1435,7 +1787,7 @@ describe('the File Explorer folder', () => {
         name: 'keeps a save made as a file whose version has not uploaded is about to take the version',
         uploaded: false,
         arrange: () => saveDuringUpdate('saved just before'),
-        takes: 'kept',
+        takes: 'saved',
         state: { inSync: false },
         bytes: 'saved just before',
       },
@@ -1482,7 +1834,7 @@ describe('the File Explorer folder', () => {
         await then?.()
 
         expect(windows.of(abs('a.txt'))).toMatchObject({
-          identity: takes === 'newer' ? 'a\nv2' : before,
+          identity: { newer: 'a\nv2', kept: before, saved: 'a\nv1' }[takes],
           ...state,
         })
         expect(readFileSync(abs('a.txt'))).toEqual(
@@ -1491,6 +1843,22 @@ describe('the File Explorer folder', () => {
         expect(windows.hydrations).toEqual(fetched ? [abs('a.txt')] : [])
       },
     )
+    it("keeps and sends a save that kept its signature, made as a file whose version has not uploaded is marked in sync to take another device's version", async () => {
+      await start([item('a', 'a.txt', { uploaded: false })])
+      await read('a', 'a.txt', 'old!')
+      saveDuringUpdate('new!', 'a.txt', writeKeepingSignature)
+      calls.length = 0
+
+      await folder.changes(changesOf([newer]))
+      expect(windows.of(abs('a.txt'))).toMatchObject({ inSync: false, hydrated: true })
+      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('new!')
+      // The watch sees the save.
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1'])
+      expect(stored.get('a')?.toString()).toBe('new!')
+    })
+
     it.each([
       { name: 'written in place', save: () => write('a.txt', 'saved here') },
       {
@@ -1768,6 +2136,17 @@ describe('the File Explorer folder', () => {
         expect(called('create')).toHaveLength(3)
         expect(stored.size).toBe(1)
       })
+
+      it('makes a new folder a placeholder when its USN moves while the daemon takes it', async () => {
+        await start()
+        mkdirSync(abs('docs'))
+        whileCreating = () => moveUsn(abs('docs'))
+
+        await folder.examine('docs')
+
+        expect(told()).toEqual(['create dir docs'])
+        expect(windows.of(abs('docs'))?.inSync).toBe(true)
+      })
     })
 
     it.each([
@@ -1956,6 +2335,28 @@ describe('the File Explorer folder', () => {
       }
     })
 
+    it('sends a save that kept its signature, made while the daemon takes bytes it answers as the replaced version', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      staleOver = 'v2'
+      write('a.txt', 'old!')
+      // To the second, as the fake's own writes leave it, so a write that keeps it can.
+      utimesSync(abs('a.txt'), 1_700_000_000, 1_700_000_000)
+      whileWriting = () => {
+        whileWriting = undefined
+        writeKeepingSignature('a.txt', 'new!')
+      }
+      calls.length = 0
+
+      await folder.examine('a.txt')
+      // The watch sees the save.
+      await folder.examine('a.txt')
+
+      expect(told()).toEqual(['write a over v1', 'write a over v1'])
+      expect(stored.get('a')?.toString()).toBe('new!')
+      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('new!')
+    })
+
     it('sends nothing while the daemon is away, and the next rebuild sends the save', async () => {
       await start([item('a', 'a.txt')])
       await read('a', 'a.txt', 'old!')
@@ -2138,6 +2539,20 @@ describe('the File Explorer folder', () => {
           shows: { 'b.txt': signed('merged\nsaved-1') },
         },
         {
+          name: 'sends a save that kept its signature, made as a renamed file is merged into another, rather than marking it in sync',
+          held: true,
+          steps: [
+            () => (mergedInto = 'merged'),
+            mv('a.txt', 'b.txt'),
+            () => saveDuringUpdate('new!', 'b.txt', writeKeepingSignature),
+            renamed('a', 'b.txt'),
+            holdsEnd,
+            examine('b.txt'),
+          ],
+          sends: ['rename a to b.txt', 'write merged over v1'],
+          holds: { merged: 'new!' },
+        },
+        {
           name: 'sends a rename still on hold before the folder is rebuilt, so the rebuild keeps it',
           steps: [rename('a', 'a.txt', 'b.txt'), rebuild, holdsEnd],
           sends: ['rename a to b.txt', 'list workingset'],
@@ -2181,6 +2596,25 @@ describe('the File Explorer folder', () => {
           sends: ['rename a to b.txt'],
         },
       ])('$name', play)
+
+      it("names a merged file's bytes as the daemon's when the merge's marks are refused with its bytes unchanged, so they are not sent again", async () => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        mergedInto = 'merged'
+        mergedVersion = versionOf('old!')
+        beforeUpdates(moveUsn, moveUsn, moveUsn)
+        calls.length = 0
+
+        await run(rename('a', 'a.txt', 'b.txt'), holdsEnd)
+        expect(windows.of(abs('b.txt'))?.inSync).toBe(false)
+        await run(examine('b.txt'), examine('b.txt'))
+
+        expect(told()).toEqual(['rename a to b.txt'])
+        expect(windows.of(abs('b.txt'))).toMatchObject({
+          identity: `merged\n${versionOf('old!')}`,
+          inSync: true,
+        })
+      })
     })
 
     describe('when a file is trashed, and when it is not', () => {

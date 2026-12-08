@@ -43,15 +43,19 @@
  * the library on this PC outside the folder cannot be read here until it has
  * uploaded. A folder the library moved while a program holds a file in it open
  * stays where it is until the next rebuild. A save that keeps a file's number,
- * size and time is not seen while the file's version has not uploaded, when
- * Windows has no mark of its own left to show it. Nor is one made to any file
- * in the instant between the check for a save and the file's removal when the
- * library drops it. Signing out, and a reset of the library, take the folder
- * down as `teardown.ts` says. A program's lock and temporary files (`~$*`,
- * `*.tmp`), a browser's download in progress (`*.crdownload`, `*.part`) and
- * Explorer's own files (`desktop.ini`, `Thumbs.db`) stay on this PC.
+ * size and time, made once the file's previous save was sent and before that
+ * version has uploaded, is not seen, since Windows has no mark of its own left
+ * to show it. Nor is one made to any file in the instant between the check for
+ * a save and the file's removal when the library drops it, or in the instant
+ * between a file's last USN check and the update marking it. Signing out, and
+ * a reset of the library, take the folder down as `teardown.ts` says. A
+ * program's lock and temporary files (`~$*`, `*.tmp`), a browser's download in
+ * progress (`*.crdownload`, `*.part`) and Explorer's own files
+ * (`desktop.ini`, `Thumbs.db`) stay on this PC.
  */
+import { createHash } from 'node:crypto'
 import {
+  createReadStream,
   existsSync,
   lstatSync,
   readdirSync,
@@ -80,6 +84,9 @@ import { Callback, type CloudEvent, type CloudFiles, type Placeholder } from './
 
 /** Bytes asked of the daemon per call. Each transfer restarts the system's 60 second fetch timeout. */
 const FETCH_CHUNK = 4 * 1024 * 1024
+
+/** How many times `markUnlessSaved` tries a mark refused while the file's bytes stay the same. */
+const MARK_TRIES = 3
 
 /** One file or folder in the sync root, by the id the daemon names it by. */
 type Entry = {
@@ -669,18 +676,41 @@ export function createFolder({
     // is back at the one the file holds.
     entry.newer = undefined
     const path = abs(entry.rel)
-    if (!inside(path) || unsent(entry)) return
+    if (!inside(path)) return
+    // Taken before `unsent` looks, so that a save made after it looked fails
+    // the mark below. Taking a USN opens the file and writes to the change
+    // journal, and this runs for every file a rebuild or a change page lists,
+    // so it is taken only for a file the mark below can be made for.
+    const marking = item.uploaded && cloud.placeholder(path)?.inSync === false
+    const usn = marking ? cloud.usn(path) : null
+    if (unsent(entry)) return
     const held = cloud.placeholder(path)
     if (!held) return
     if (item.uploaded) {
-      if (held.inSync) return
-      const { sent } = parseIdentity(held.identity)
+      // A file out of sync now that was in sync when `marking` was read was
+      // saved to since, and that save's own change sends it.
+      if (!marking || held.inSync) return
       // The version uploaded, and the file is as the daemon had it.
-      cloud.update(path, placeholder(item))
-      // A file with no bytes holds no save, whatever its identity names.
-      entry.sent = cloud.attributes(path)?.hydrated ? sent : signature(path)
+      const { outcome } = await markUnlessSaved(
+        entry.id,
+        path,
+        item.contentVersion,
+        { usn, sent: parseIdentity(held.identity).sent },
+        (usn, sent) => {
+          if (!cloud.update(path, placeholder(item), false, false, usn)) return false
+          // A file with no bytes holds no save, whatever its identity names.
+          entry.sent = cloud.attributes(path)?.hydrated ? sent : signature(path)
+          return true
+        },
+      )
       // A save since `unsent` looked would now count as the library's bytes.
-      if (unsent(entry)) cloud.update(path, placeholder(item, false))
+      if (outcome === 'marked' && unsent(entry)) cloud.update(path, placeholder(item, false))
+      // Named with no signature, a save that kept its signature still reads
+      // as one, and is sent when the watch or the program's close next
+      // examines the file.
+      if (outcome === 'saved') cloud.update(path, placeholder(item, false))
+      // The file's next change tries the mark again.
+      if (outcome === 'refused') entry.newer = item
       return
     }
     // The version is not on the indexer in use, as after a change of indexer.
@@ -744,8 +774,12 @@ export function createFolder({
    */
   async function replace(entry: Entry, item: ProviderItem): Promise<void> {
     const path = abs(entry.rel)
-    // Read before `unsent` looks. Read after, a file in sync that was saved
-    // to in between would pass for one whose version has not uploaded.
+    // Taken before `held` is read and `unsent` looks, so that a save made
+    // after they did fails the mark below. Only a file out of sync is marked,
+    // so one in sync takes none. A save to it made before `held` is read
+    // reads as unsent, and one made after fails the `verify` of the update
+    // that drops its bytes.
+    const usn = cloud.placeholder(path)?.inSync === false ? cloud.usn(path) : null
     const held = cloud.placeholder(path)
     // A save made here goes to the daemon first, which orders the two
     // versions and answers with the one the file should hold.
@@ -761,15 +795,30 @@ export function createFolder({
     // is out of sync is marked in sync first. The update then has Windows
     // verify the mark, and so refuses a save made since for this file as for
     // any other.
-    const marked =
-      !held.inSync &&
-      cloud.update(path, {
-        ...placeholder(item),
-        identity: [entry.id, entry.version].join('\n'),
-        inSync: true,
-      })
-    // A save made after `unsent` looked and before that mark left the file
-    // out of sync, as it already was, and shows only in its signature.
+    const { outcome } = held.inSync
+      ? { outcome: 'in sync' }
+      : await markUnlessSaved(entry.id, path, entry.version, { usn, sent: '' }, (usn) =>
+          cloud.update(
+            path,
+            { ...placeholder(item), identity: [entry.id, entry.version].join('\n'), inSync: true },
+            false,
+            false,
+            usn,
+          ),
+        )
+    const marked = outcome === 'marked'
+    // Named with no signature, a save that kept its signature still reads as
+    // one. The watch or the program's close examines the file next, and that
+    // sends the save before the version is tried again.
+    if (outcome === 'saved') {
+      cloud.update(path, { ...asItWas, identity: [entry.id, entry.version].join('\n') })
+      return
+    }
+    // The version waits in `newer` for the file's next change.
+    if (outcome === 'refused') return
+    // Where Windows gave no USN, a save made after `unsent` looked and before
+    // that mark left the file out of sync, as it already was, and shows only
+    // in its signature.
     if (marked && before.hydrated && !heldBy(path, held.identity, library)) {
       cloud.update(path, asItWas)
       return
@@ -805,6 +854,8 @@ export function createFolder({
     // Sent nowhere while the link is closed: the daemon answering can hold
     // another library, and the next rebuild's scan sends what is left out of sync.
     if (!linked) return
+    // Taken before the signature, so that a save made after it fails `mark`.
+    const usn = cloud.usn(path)
     const sent = signature(path)
     const item = await staged(path, (copy) =>
       daemon<ProviderWriteResult>('write', entry.id, copy, entry.version),
@@ -814,35 +865,140 @@ export function createFolder({
     // back. The daemon keeps the newer one, and the file takes it.
     if (item.stale) {
       entry.sent = sent
-      const same = signature(path) === sent
       // The daemon has these bytes, as the version the file started from,
       // which may not have uploaded. Out of sync with that named, the file
       // keeps them until `replace` gives it the newer version, and is not
       // taken for a save to send again. A file a program saved by replacing
       // it is a plain one, which takes no version until it is the item's
       // placeholder again. One written to since is the next save.
-      const identity = [entry.id, entry.version, sent, library ?? ''].join('\n')
-      if (!cloud.placeholder(path)) cloud.convert(path, identity, false)
-      else if (same) cloud.update(path, { ...placeholder(item), identity, inSync: false })
-      return replace(entry, item)
+      if (cloud.placeholder(path) && signature(path) !== sent) return replace(entry, item)
+      const name = (usn: bigint | null, sent: string) => {
+        const identity = [entry.id, entry.version, sent, library ?? ''].join('\n')
+        return cloud.placeholder(path)
+          ? cloud.update(path, { ...placeholder(item), identity, inSync: false }, false, false, usn)
+          : cloud.convert(path, identity, false, usn)
+      }
+      // A save that kept the signature moved the USN, and named as the
+      // daemon's bytes it would be dropped for the newer version.
+      const { outcome } = await markUnlessSaved(entry.id, path, entry.version, { usn, sent }, name)
+      if (outcome === 'marked') return replace(entry, item)
+      // Named with no signature, a save that kept its signature still reads
+      // as one. A plain file reads as one already.
+      if (outcome === 'saved' && cloud.placeholder(path)) {
+        cloud.update(path, {
+          ...placeholder(item),
+          identity: [entry.id, entry.version].join('\n'),
+          inSync: false,
+        })
+      }
+      // The watch or the program's close examines the file next, and
+      // `replace` sends it again before it tries the version. The daemon's
+      // answer then takes the save, or names the bytes once more.
+      entry.newer = item
+      return
     }
     entry.version = item.contentVersion
     entry.newer = undefined
     entry.sent = sent
-    mark(path, item, sent)
+    await mark(entry, item, sent, usn)
     logger.info('folder', 'saved', { id: entry.id })
   }
 
   /**
-   * Makes the file at `path` the item's placeholder. `sent` is the file's
-   * signature when its bytes were read for the daemon. A file written to
-   * since is left out of sync, and that write is the next save.
+   * Makes the entry's file the item's placeholder. `sent` is the file's
+   * signature when its bytes were read for the daemon, and `usn` its USN
+   * taken before that. A file written to since, its signature kept or not, is
+   * left out of sync naming no signature, and that write is the next save,
+   * sent when the watch or the program's close examines the file.
    */
-  function mark(path: string, item: ProviderItem, sent: string): void {
-    const next = placeholder(item, item.uploaded && signature(path) === sent, sent, library ?? '')
+  async function mark(entry: Entry, item: ProviderItem, sent: string, usn: bigint | null) {
+    const path = abs(entry.rel)
     // A file a program saved by replacing it is a plain one.
-    if (cloud.placeholder(path)) cloud.update(path, next)
-    else cloud.convert(path, next.identity, next.inSync)
+    const put = (next: Placeholder, usn?: bigint | null) =>
+      cloud.placeholder(path)
+        ? cloud.update(path, next, false, false, usn)
+        : cloud.convert(path, next.identity, next.inSync, usn)
+    const { outcome } = await markUnlessSaved(
+      entry.id,
+      path,
+      item.contentVersion,
+      { usn, sent },
+      (usn, sent) =>
+        put(placeholder(item, item.uploaded && signature(path) === sent, sent, library ?? ''), usn),
+      // Out of sync, naming bytes the daemon has, so that they are not sent again.
+      (usn, sent) => put(placeholder(item, false, sent, library ?? ''), usn),
+    )
+    if (outcome === 'saved') put(placeholder(item, false))
+    // The file's next change tries the mark again, as in `match`.
+    if (outcome === 'refused') entry.newer = item
+  }
+
+  /**
+   * Whether the file holds the bytes of `version`, which as a content
+   * version is the daemon's hash of them, `sha256:<hex>`, and how many bytes
+   * were read to tell. A version in any other form never matches, so the
+   * bytes count as changed and are sent. A file whose bytes are not all on
+   * disk holds no save, and reading it would have Windows fetch them through
+   * this process, so it counts as holding them.
+   */
+  async function holds(path: string, version: string): Promise<{ same: boolean; read: number }> {
+    const attributes = cloud.attributes(path)
+    if (!attributes) return { same: false, read: 0 }
+    if (!attributes.hydrated) return { same: true, read: 0 }
+    const hash = createHash('sha256')
+    let read = 0
+    for await (const chunk of createReadStream(path)) {
+      hash.update(chunk)
+      read += chunk.length
+    }
+    return { same: version === `sha256:${hash.digest('hex')}`, read }
+  }
+
+  /**
+   * Runs `mark`, an update of the file's placeholder that `usn` guards, with
+   * the USN and signature taken before the file's bytes were last checked.
+   * The update is not made for a file whose USN moved since, which a save
+   * does, and so do a program closing a file it changed, a pin and Free up
+   * space. So after each refusal a new USN and signature are taken and the
+   * file's bytes compared with `version`, and while they match the mark is
+   * tried again with those. Answers `saved` once they no longer match, which
+   * the caller leaves to be sent. After `MARK_TRIES` refusals with the bytes
+   * unchanged it runs `leave`, the caller's write for a file not marked,
+   * guarded by the USN taken before the last comparison, and answers `saved`
+   * where that USN moved too, since a save made after the comparison would
+   * otherwise be named as the daemon's bytes. Otherwise it answers `refused`.
+   * Each answer comes with the signature last taken. The comparison reads the
+   * whole file while every other step of the folder waits, so each one is
+   * logged with its size and time.
+   */
+  async function markUnlessSaved(
+    id: string,
+    path: string,
+    version: string,
+    first: { usn: bigint | null; sent: string },
+    mark: (usn: bigint | null, sent: string) => boolean,
+    leave?: (usn: bigint | null, sent: string) => boolean,
+  ): Promise<{ outcome: 'marked' | 'saved' | 'refused'; sent: string }> {
+    let { usn, sent } = first
+    for (let tries = 1; !mark(usn, sent); tries++) {
+      usn = cloud.usn(path)
+      sent = signature(path)
+      const started = performance.now()
+      const { same, read } = await holds(path, version)
+      logger.info('folder', 'usn_moved', {
+        id,
+        outcome: same ? 'unchanged' : 'saved',
+        bytes: read,
+        ms: Math.round(performance.now() - started),
+      })
+      if (!same) return { outcome: 'saved', sent }
+      if (tries === MARK_TRIES) {
+        logger.warn('folder', 'mark_refused', { id, tries })
+        if (leave && !leave(usn, sent)) return { outcome: 'saved', sent }
+        return { outcome: 'refused', sent }
+      }
+    }
+    return { outcome: 'marked', sent }
   }
 
   /** Sends a file or folder made in the folder to the daemon. */
@@ -860,6 +1016,9 @@ export function createFolder({
     const parent = await parentId(rel)
     // Sending the folder first examines what is in it, this file too.
     if (byRel.has(key(rel))) return
+    // As in `save`. A folder holds no bytes to compare, and its mark is not
+    // checked.
+    const usn = directory ? null : cloud.usn(path)
     const sent = signature(path)
     const create = (...file: string[]) =>
       daemon<ProviderItem>('create', parent, basename(rel), directory ? 'dir' : 'file', ...file)
@@ -871,7 +1030,7 @@ export function createFolder({
     logger.info('folder', 'added', { id: item.id })
     // Deleted while the daemon was taking it.
     if (cloud.attributes(path) === null && !existsSync(path)) return trash(entry)
-    mark(path, item, sent)
+    await mark(entry, item, sent, usn)
   }
 
   /** Tells the daemon a file or folder was deleted here or moved out of the folder. */
@@ -918,6 +1077,9 @@ export function createFolder({
         if (!early.has(item.id)) early.set(item.id, item)
       })
       if (left) await retire([left])
+      // `match` leaves a save to the examine of the file, which this is, and
+      // one waiting for the item it applied is sent now that it has been.
+      if (!entry.newer && unsent(entry)) await save(entry)
     } else if (unsent(entry)) await save(entry)
     else if (attributes.pinned && !attributes.hydrated) cloud.hydrate(path)
     // Free up space in Explorer marks the file unpinned and leaves removing
@@ -1430,10 +1592,30 @@ export function createFolder({
       byId.delete(entry.id)
       entry.id = item.id
       byId.set(item.id, entry)
-      const held = cloud.placeholder(abs(entry.rel))
-      // Still the library the identity named that had these bytes, if any did.
-      const { library: had } = parseIdentity(held?.identity ?? '')
-      cloud.update(abs(entry.rel), placeholder(item, held?.inSync ?? false, entry.sent, had))
+      const path = abs(entry.rel)
+      // Taken before `held` is read, so that a save made since fails the
+      // update, which would otherwise mark the save in sync.
+      const usn = cloud.usn(path)
+      const held = cloud.placeholder(path)
+      // Still the library that had these bytes, if any did. An identity in
+      // sync names none, and its bytes are this library's.
+      const had = held?.inSync ? (library ?? '') : parseIdentity(held?.identity ?? '').library
+      const inSync = held?.inSync ?? false
+      const { outcome, sent } = await markUnlessSaved(
+        entry.id,
+        path,
+        item.contentVersion,
+        { usn, sent: entry.sent },
+        (usn, sent) => cloud.update(path, placeholder(item, inSync, sent, had), false, false, usn),
+        // Out of sync, naming bytes the daemon has.
+        (usn, sent) => cloud.update(path, placeholder(item, false, sent, had), false, false, usn),
+      )
+      if (outcome !== 'saved') entry.sent = sent
+      // Named with no signature, the save reads as one of the merged item,
+      // and the watch or the program's close sends it.
+      if (outcome === 'saved') cloud.update(path, placeholder(item, false))
+      // The file's next change marks it in sync where its version has uploaded.
+      if (outcome === 'refused') entry.newer = item
       // The identity now names the merged item's version, and a read is
       // served only where the two agree.
       entry.version = item.contentVersion
