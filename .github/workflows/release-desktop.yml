@@ -1,12 +1,13 @@
 name: Release Desktop
 
 # Builds the macOS app as a notarized disk image, plus the zip installed apps
-# update from, and attaches both to a desktop release. A prerelease
-# (desktop/vX.Y.Z-rc.N) builds the beta app. The stable tag the Finalize
-# Release workflow promotes it to builds the shipping app and the beta app
-# again, because beta installs update from stable releases too and only take a
-# zip signed as the beta. Both tags name the same commit, so the builds differ
-# only in identity and version.
+# update from, and the Windows app as a Squirrel.Windows Setup.exe, plus the
+# package and release list Squirrel's updater reads, which the Windows app
+# does not use yet, and attaches them all to a desktop release. A prerelease (desktop/vX.Y.Z-rc.N) builds the beta app.
+# The stable tag the Finalize Release workflow promotes it to builds the
+# shipping app and the beta app again, because beta installs update from
+# stable releases too and only take a zip signed as the beta. Both tags name
+# the same commit, so the builds differ only in identity and version.
 #
 # Releases here are immutable, so publish-releases.ts creates a desktop release
 # as a draft and starts this workflow from its tag. The files are attached to
@@ -26,7 +27,7 @@ on:
         required: false
         type: string
       upload:
-        description: 'Attach the disk images and update zips to the release named by tag. Off = build only, the artifacts stay on the run.'
+        description: 'Attach the disk images, installers and update files to the release named by tag. Off = build only, the artifacts stay on the run.'
         required: false
         type: boolean
         default: false
@@ -129,11 +130,82 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    # GitHub's hosted Windows image is x64, so bun install fetches the x64
+    # Electron and the SDK's win32-x64 addon, and the Bun the setup action
+    # installs is the x64 runtime that ships inside the app.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        # The same apps as the macOS build, chosen the same way, so each
+        # release offers testers and users the same Windows and Mac apps.
+        context: ${{ fromJSON(inputs.tag == '' && format('["{0}"]', inputs.context) || (contains(inputs.tag, '-rc.') && '["beta"]' || '["prod","beta"]')) }}
+    env:
+      # A step's `if` cannot read secrets, so whether signing is set up is read here.
+      SIGNS: ${{ secrets.AZURE_KEY_VAULT_URI != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup
+        uses: ./.github/actions/setup
+
+      - name: Fetch Electron
+        run: bun run desktop:setup
+
+      # The build signs with the certificate in Azure Key Vault when all five
+      # AZURE_* secrets reach it, as SiaFoundation/desktop does. A tagged build
+      # fails without them, since its installer goes to users, so only a run
+      # without a tag builds unsigned. AzureSignTool is installed only to sign.
+      - name: Install AzureSignTool
+        if: ${{ env.SIGNS == 'true' }}
+        shell: bash
+        run: dotnet tool install --global AzureSignTool --version 7.0.1
+
+      - name: Refuse an unsigned release
+        if: ${{ env.SIGNS != 'true' && inputs.tag != '' }}
+        shell: bash
+        run: |
+          echo "::error::The ${{ matrix.context }} Windows app for ${{ inputs.tag }} would be unsigned, since the AZURE_* secrets do not reach this workflow."
+          exit 1
+
+      - name: Note an unsigned build
+        if: ${{ env.SIGNS != 'true' && inputs.tag == '' }}
+        shell: bash
+        run: echo "::warning::The ${{ matrix.context }} Windows app is built unsigned, since the AZURE_* secrets do not reach this workflow."
+
+      - name: Build and sign
+        id: release
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          SIA_CONTEXT: ${{ matrix.context }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SIA_BUILD_NUMBER: ${{ github.run_number }}
+          AZURE_KEY_VAULT_URI: ${{ secrets.AZURE_KEY_VAULT_URI }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_CERT_NAME: ${{ secrets.AZURE_CERT_NAME }}
+        run: bun run release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-windows-${{ matrix.context }}
+          path: |
+            ${{ steps.release.outputs.setup }}
+            ${{ steps.release.outputs.nupkg }}
+            ${{ steps.release.outputs.releases }}
+          if-no-files-found: error
+          retention-days: 7
+
   upload:
     # Attach when the dispatch opts in, as publish-releases.ts does, or as an
     # operator does to finish a draft whose build failed.
     if: ${{ inputs.upload }}
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -169,7 +241,7 @@ jobs:
 
       # A published release takes no new file, so attaching is refused unless
       # the release is still the draft publish-releases.ts made.
-      - name: Upload disk images and update zips to release
+      - name: Upload disk images, installers and update files to release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -180,7 +252,7 @@ jobs:
             echo "$TAG is already published, and a published release takes no new file."
             exit 1
           fi
-          gh release upload "$TAG" dist/*.dmg dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/*.dmg dist/*.zip dist/*-setup.exe dist/*.nupkg dist/*-RELEASES --clobber --repo "$GITHUB_REPOSITORY"
 
       # --latest=false keeps the latest release a cli one, the release
       # releases/latest/download serves, though this build finishes after it.

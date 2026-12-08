@@ -112,15 +112,13 @@ describe("a changeset's platforms", () => {
     )
     const all = [plain, iosOnly]
     expect(entryPlatforms('mobile', 'Works with iCloud.', all)).toEqual(['ios'])
-    expect(entryPlatforms('desktop', 'Shared everywhere.', all)).toEqual(['macos'])
+    expect(entryPlatforms('desktop', 'Shared everywhere.', all)).toEqual(['macos', 'windows'])
     expect(entryPlatforms('mobile', 'No changeset says this.', all)).toEqual(['ios', 'android'])
   })
 
   test('a platforms line naming no platform of the app applies to all of them', () => {
-    const windowsOnly = parseChangeset(
-      '---\ndesktop: patch\nplatforms: windows\n---\n\nExplorer.\n',
-    )
-    expect(entryPlatforms('desktop', 'Explorer.', [windowsOnly])).toEqual(['macos'])
+    const linuxOnly = parseChangeset('---\ndesktop: patch\nplatforms: linux\n---\n\nNautilus.\n')
+    expect(entryPlatforms('desktop', 'Nautilus.', [linuxOnly])).toEqual(['macos', 'windows'])
   })
 })
 
@@ -249,11 +247,11 @@ describe('tester notes', () => {
       parseTesting(
         {
           ...desktop,
-          sinceRelease: { from: null, items: [{ text: 'x', platforms: ['windows'] }] },
+          sinceRelease: { from: null, items: [{ text: 'x', platforms: ['linux'] }] },
         },
         'desktop',
       ),
-    ).toThrow('needs platforms from macos')
+    ).toThrow('needs platforms from macos, windows')
     expect(() => parseTesting({ ...desktop, app: 'web' }, 'desktop')).toThrow('unknown fields')
   })
 })

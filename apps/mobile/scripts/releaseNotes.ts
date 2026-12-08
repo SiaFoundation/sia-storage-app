@@ -42,9 +42,9 @@ export const APP_NAMES: readonly AppName[] = ['mobile', 'desktop']
 
 export const APPS: Record<AppName, { dir: string; platforms: readonly Platform[] }> = {
   mobile: { dir: path.join(REPO, 'apps/mobile'), platforms: ['ios', 'android'] },
-  // The platforms the desktop release builds. release-desktop.yml builds only
-  // the macOS app, so Windows and Linux join here when it builds them too.
-  desktop: { dir: path.join(REPO, 'apps/desktop'), platforms: ['macos'] },
+  // The platforms the desktop release builds, which release-desktop.yml
+  // decides. Linux joins here when it builds a Linux app too.
+  desktop: { dir: path.join(REPO, 'apps/desktop'), platforms: ['macos', 'windows'] },
 }
 
 export const PLATFORM_NAMES: Record<Platform, string> = {

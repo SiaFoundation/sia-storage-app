@@ -140,18 +140,20 @@ build, so it never replaces the app under someone else's test.
 work with no account or signing setup. The app reports it: the Finder row in its
 window reads "Not in this build".
 
-Beta and release builds come from `.github/workflows/release-desktop.yml`, which runs
-`bun run desktop:release` for a `desktop/v*` tag: a candidate tag (`-rc.N`) builds
-the beta app, the stable tag builds the shipping one and the beta app again, and
-each build attaches a notarized disk image and an update zip to its release.
-Installed beta and shipping apps update themselves from those zips, the beta from
-every desktop release and the shipping app from stable ones (`src/main/updates.ts`
-in `apps/desktop`). Releases in this repository are immutable once
-published, so `scripts/publish-releases.ts` creates a desktop or CLI release as a
-draft, starts its build workflow from the tag, and the workflow publishes the
-draft once the files are attached. The same script runs locally with a
-Developer ID identity in the keychain and `APPLE_API_KEY`, `APPLE_API_ISSUER` and
-`APPLE_KEY_B64` set; `DRY_RUN=true` skips notarization.
+Beta and release builds come from `.github/workflows/release-desktop.yml`, which
+runs `bun run desktop:release` for a `desktop/v*` tag: a candidate tag (`-rc.N`)
+builds the beta app, the stable tag builds the shipping one and the beta app again,
+on macOS and on Windows. Each macOS build attaches a notarized disk image and an
+update zip to its release, and each Windows build a Squirrel.Windows Setup.exe with
+the package and release list Squirrel's updater reads. Installed beta and shipping
+Mac apps update themselves from those zips, the beta from every desktop release and
+the shipping app from stable ones (`src/main/updates.ts` in `apps/desktop`). The
+Windows app does not update itself yet. Releases in this repository are immutable
+once published, so `scripts/publish-releases.ts` creates a desktop or CLI release as
+a draft, starts its build workflow from the tag, and the workflow publishes the
+draft once the files are attached. The same script runs locally with a Developer ID
+identity in the keychain and `APPLE_API_KEY`, `APPLE_API_ISSUER` and `APPLE_KEY_B64`
+set; `DRY_RUN=true` skips notarization.
 
 ### Developing with sim
 

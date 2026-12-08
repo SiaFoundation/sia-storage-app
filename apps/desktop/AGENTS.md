@@ -103,7 +103,8 @@ running the build, both x64: `bun run build/win32.ts <context>` from
 `apps/desktop` writes the app folder to `dist/win32/<app name>`, and
 Setup.exe, the full package and the release list to
 `dist/win32/<app name> installer`. On Windows, `build/release.ts` runs the
-same build for a tag. The daemon and the provider are scripts for the bundled
+same build for a tag, which the release workflow's Windows job does for each
+app the tag builds. The daemon and the provider are scripts for the bundled
 Bun runtime, and the provider compiles its C shim when it connects, so nothing
 native is built. A Windows build reads only the identity from the committed
 `<context>.example.env` and any `SIA_*` variables over it, since it has no
