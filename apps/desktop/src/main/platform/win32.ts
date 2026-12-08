@@ -19,7 +19,7 @@ import { closeSync, openSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { log } from '../log'
-import { dataDir, providerLogPath } from '../paths'
+import { buildVariant, dataDir, providerLogPath } from '../paths'
 import { windowsIcon } from './standardChrome'
 import type { PlatformIntegration, ShellConfig, ShellState, StopOptions } from './types'
 
@@ -27,11 +27,24 @@ import type { PlatformIntegration, ShellConfig, ShellState, StopOptions } from '
 const READY_TIMEOUT_MS = 60_000
 const EXIT_TIMEOUT_MS = 5_000
 /**
- * Signing out waits on the folder's removal after the tray is gone, so a
- * PowerShell call in it that never returns would leave the app unable to
- * quit. A removal ended partway goes on from its record on the next try.
+ * How long the folder's removal may go without printing a line before it is
+ * ended. Signing out waits on it after the tray is gone, so a PowerShell call
+ * in it that never returns would leave the app unable to quit. A limit on the
+ * whole removal would end one deleting a large library's files on every try,
+ * so the provider prints a line before each PowerShell call and every 100
+ * files and folders it removes instead. A removal ended partway goes on from
+ * its record on the next try.
  */
 const REMOVE_TIMEOUT_MS = 120_000
+/**
+ * Sim sets `SIA_REMOVE_QUIET_MS` to a few seconds, so a scenario can sign
+ * out of a library whose removal runs far past it and show that the
+ * provider's lines keep it going. Only the dev and test builds read it.
+ */
+function removeQuietMs(): number {
+  const ms = Number(process.env.SIA_REMOVE_QUIET_MS)
+  return ms > 0 && ['dev', 'test'].includes(buildVariant()) ? ms : REMOVE_TIMEOUT_MS
+}
 /**
  * How long after the provider exits it is started again. The wait doubles,
  * up to the cap, each time it exits, and goes back to the shortest once the
@@ -105,7 +118,7 @@ function killTree(child: ChildProcess): void {
  * Has the provider take the folder down, as `teardown.ts` beside the
  * provider says. `pending` while the folder is still at its name because a
  * program has a file in it open, which the next `remove` or `serve` goes on
- * with.
+ * with. Ended once it has printed nothing for `timeoutMs`.
  */
 async function removeFolder(
   config: ShellConfig,
@@ -116,9 +129,15 @@ async function removeFolder(
   const code = await Promise.race([
     exited(child),
     new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), timeoutMs)
+      const wait = () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => resolve('timeout'), timeoutMs)
+      }
+      child.stdout?.on('data', wait)
+      wait()
     }),
   ])
+  child.stdout?.removeAllListeners('data')
   clearTimeout(timer)
   if (code === 'timeout') {
     killTree(child)
@@ -149,7 +168,7 @@ export function createWindowsIntegration(
     restartMs = RESTART_MS,
     steadyMs = STEADY_MS,
     exitMs = EXIT_TIMEOUT_MS,
-    removeMs = REMOVE_TIMEOUT_MS,
+    removeMs = removeQuietMs(),
   } = timing
   let state: ShellState = 'absent'
   let provider: ChildProcess | null = null

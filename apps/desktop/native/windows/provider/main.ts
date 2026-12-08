@@ -10,7 +10,8 @@
  * callback for. It prints `ready` once the folder is served, and ends when
  * its standard input closes, which is how the app stops it and what happens
  * when the app dies. `remove` takes the folder down at sign-out, as
- * `teardown.ts` says, and exits 2 while that is not finished.
+ * `teardown.ts` says, prints `removing` as it goes, and exits 2 while that
+ * is not finished.
  *
  * usage: bun main.ts serve <folder> <mount id> <display name> <icon>
  *        bun main.ts remove <folder> <mount id>
@@ -20,7 +21,7 @@
  * to provider.log in the daemon's data directory, `~/.sia` unless
  * SIA_DATA_DIR says otherwise.
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, watch } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, watch, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { type ProviderChanges, WORKING_SET_ID } from '@siastorage/core/types'
 import { addAppender, formatPlainLog, logger } from '@siastorage/logger'
@@ -44,6 +45,8 @@ const CHANGES_POLL_MS = 1000
 const CALL_TIMEOUT_MS = 5 * 60_000
 /** A range not served within the system's 60 second fetch timeout is of no use. */
 const FETCH_TIMEOUT_MS = 60_000
+/** How many items `prune` looks at between the lines `remove` prints to say it is still going. */
+const PROGRESS_EVERY = 100
 
 const failed = (event: string) => (e: unknown) =>
   logger.error('provider', event, { error: e as Error })
@@ -173,24 +176,46 @@ async function serve(root: string, mountId: string, name: string, icon: string):
   }
 }
 
-function syncRoot(root: string, mountId: string): SyncRoot {
+/** `report` is called before each call on the sync root and every `PROGRESS_EVERY` items `prune` looks at. */
+function syncRoot(root: string, mountId: string, report: () => void = () => {}): SyncRoot {
   return {
-    registered: () => syncRootRegistered(mountId),
+    registered: () => {
+      report()
+      return syncRootRegistered(mountId)
+    },
     prune: (busy) => {
+      report()
       const cloud = connectCloudFiles(root)
+      let seen = 0
       try {
-        prune(cloud, root, root, null, busy)
+        prune(cloud, root, root, null, busy, () => {
+          if (++seen % PROGRESS_EVERY === 0) report()
+        })
       } finally {
         cloud.disconnect()
       }
     },
-    unregister: () => unregisterSyncRoot(mountId),
+    unregister: () => {
+      report()
+      unregisterSyncRoot(mountId)
+    },
   }
 }
 
-/** Takes the folder down, as `teardown.ts` says. */
+/**
+ * Takes the folder down, as `teardown.ts` says. The app ends a removal that
+ * goes quiet, so it prints a line as it goes, with `writeSync` since `prune`
+ * and the PowerShell calls hold the event loop. A write to a pipe the app has
+ * closed, as when it is ended during sign-out, throws, and is ignored so the
+ * removal still finishes.
+ */
 function remove(root: string, mountId: string): void {
-  if (teardown(root, syncRoot(root, mountId)) === 'pending') process.exitCode = 2
+  const report = () => {
+    try {
+      writeSync(1, 'removing\n')
+    } catch {}
+  }
+  if (teardown(root, syncRoot(root, mountId, report)) === 'pending') process.exitCode = 2
 }
 
 const [mode, root, mountId, name, icon] = process.argv.slice(2)

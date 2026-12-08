@@ -18,7 +18,7 @@ export async function laptopFilesInExplorer(
   ctx: Pick<PcAndLaptop, 'devices' | 'seed' | 'converge' | 'step' | 'waitFor'>,
   count: number,
   size: number,
-  opts: { convergeTimeoutMs?: number } = {},
+  opts: { convergeTimeoutMs?: number; listTimeoutMs?: number } = {},
 ): Promise<Array<{ id: string; name: string; path: string }>> {
   const one = count === 1
   const files = await ctx.step(one ? 'laptop adds a file' : `laptop adds ${count} files`, () =>
@@ -34,7 +34,7 @@ export async function laptopFilesInExplorer(
         const names = await ctx.devices.pc.explorerList()
         return files.every((f) => names.includes(f.name))
       },
-      { timeoutMs: 60_000, intervalMs: 500 },
+      { timeoutMs: opts.listTimeoutMs ?? 60_000, intervalMs: 500 },
     ),
   )
   return files

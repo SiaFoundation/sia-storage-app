@@ -118,6 +118,60 @@ function installKey(commit: string): string {
   return new Bun.CryptoHasher('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
 }
 
+/**
+ * Clicks the app's More button, chooses Sign Out from its menu and confirms
+ * the dialog, finding each in the app's windows by its accessible name.
+ * Chromium builds its accessibility tree only once a client asks for it, so
+ * each control is looked for again until it shows. A control with no Invoke
+ * is focused and sent Enter. On failure it prints every named control the
+ * app's windows hold.
+ */
+const SIGN_OUT = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+$A = [System.Windows.Automation.AutomationElement]
+$T = [System.Windows.Automation.ControlType]
+function AppWindows {
+  $pids = @(Get-Process electron -ErrorAction SilentlyContinue | ForEach-Object Id)
+  $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) |
+    Where-Object { $pids -contains $_.Current.ProcessId }
+}
+function Find([string]$what, [System.Windows.Automation.ControlType[]]$types, [scriptblock]$match) {
+  $byType = [System.Windows.Automation.Condition]::FalseCondition
+  foreach ($type in $types) {
+    $byType = New-Object System.Windows.Automation.OrCondition($byType, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $type)))
+  }
+  $end = (Get-Date).AddSeconds(30)
+  do {
+    foreach ($window in AppWindows) {
+      foreach ($element in $window.FindAll('Subtree', $byType)) {
+        if (& $match $element.Current.Name) { return $element }
+      }
+    }
+    Start-Sleep -Milliseconds 250
+  } while ((Get-Date) -lt $end)
+  $found = foreach ($window in AppWindows) {
+    foreach ($element in $window.FindAll('Subtree', [System.Windows.Automation.Condition]::TrueCondition)) {
+      if ($element.Current.Name) { "$($element.Current.ControlType.ProgrammaticName) $($element.Current.Name)" }
+    }
+  }
+  throw "The app showed no $what within 30 seconds. Its windows hold: $($found -join '; ')"
+}
+function Press($element) {
+  $invoke = $null
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+    $invoke.Invoke()
+  } else {
+    $element.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  }
+}
+Press (Find 'More button' @($T::Button) { param($n) $n -eq 'More' })
+Press (Find 'Sign Out menu item' @($T::MenuItem) { param($n) $n -like 'Sign Out*' })
+# The dialog is Windows' task dialog, whose buttons show as panes.
+Press (Find 'Sign Out button' @($T::Button, $T::Pane) { param($n) $n -eq 'Sign Out' })
+`
+
 /** How long `holdOpen` keeps a file open when nothing releases it. */
 const HOLD_MS = 5 * 60_000
 
@@ -127,6 +181,9 @@ type HeldProgram = { exitCode: number; stdout: string; stderr: string }
 export class WindowsDevice implements Device {
   readonly kind = 'windows' as const
   private readonly host = new WindowsHost()
+
+  /** What the app is started with beyond the device's own environment, which `start` sets. */
+  private appEnv: Record<string, string> = {}
 
   constructor(
     readonly name: string,
@@ -218,6 +275,63 @@ export class WindowsDevice implements Device {
       (name) =>
         name.startsWith(folder) && /^( \(not uploaded( \d+)?\))?$/.test(name.slice(folder.length)),
     )
+  }
+
+  /**
+   * Signs out as a person does, through UI Automation in the VM's desktop
+   * session: opens the app's window, clicks More, chooses Sign Out from the
+   * menu and confirms in the dialog. Returns once the dialog's button is
+   * pressed. The app then takes the File Explorer folder down, wipes the
+   * library and relaunches itself signed out, as a process sim did not start.
+   */
+  async signOut(): Promise<void> {
+    await this.openWindow()
+    const out = await this.host.agent<{ exitCode: number; stderr: string }>(
+      '/exec',
+      {
+        command: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SIGN_OUT],
+        timeoutMs: 90_000,
+      },
+      100_000,
+    )
+    if (out.exitCode !== 0) {
+      throw new Error(`Signing ${this.name} out through the app failed: ${out.stderr.trim()}`)
+    }
+  }
+
+  /**
+   * Whether Windows has the app's folder registered as a sync root, asked
+   * the way the provider asks it.
+   */
+  async syncRootRegistered(): Promise<boolean> {
+    const syncRoot = `${this.worktree}\\apps\\desktop\\native\\windows\\provider\\syncRoot.ts`
+    const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
+      '/exec',
+      {
+        command: [
+          GUEST.bun,
+          '-e',
+          `const { syncRootRegistered } = await import(${JSON.stringify(syncRoot)})
+console.log(syncRootRegistered(${JSON.stringify(IDENTITY.domainId)}))`,
+        ],
+        cwd: this.worktree,
+      },
+    )
+    const answer = out.stdout.trim()
+    if (out.exitCode !== 0 || (answer !== 'true' && answer !== 'false')) {
+      throw new Error(
+        `Asking whether ${this.name}'s sync root is registered failed: ${out.stderr.trim()}`,
+      )
+    }
+    return answer === 'true'
+  }
+
+  /** Whether the device's data directory has an account, which signing out deletes. */
+  async hasAccount(): Promise<boolean> {
+    const { exists } = await this.host.agent<{ exists: boolean }>('/stat', {
+      path: `${this.dataDir}\\secrets.json`,
+    })
+    return exists
   }
 
   /** The daemon's environment, which the CLI and the app hand on to it alike. */
@@ -313,9 +427,13 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
    * The VM's desktop session runs one copy of the app, so the lease comes
    * first, and every app and daemon a device left behind is stopped before
    * the build, since Windows will not replace an executable or a library a
-   * running process holds open.
+   * running process holds open. `appEnv` is added to the app's environment
+   * for this start and every later one.
    */
-  async start(): Promise<void> {
+  async start(
+    opts: { relaunchAfterCrash?: boolean; appEnv?: Record<string, string> } = {},
+  ): Promise<void> {
+    if (opts.appEnv) this.appEnv = opts.appEnv
     await takeLease(LEASE_CONTEXT, 'Sia Storage', this.session.name, {
       waitsFor: `the desktop of the Windows VM ${VM_NAME}`,
     })
@@ -345,10 +463,7 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
       })
     }
     const served = await this.servings()
-    const signedIn = await this.host.agent<{ exists: boolean }>('/stat', {
-      path: `${this.dataDir}\\secrets.json`,
-    })
-    if (!signedIn.exists) await this.cli('connect')
+    if (!(await this.hasAccount())) await this.cli('connect')
     await this.host.agent('/spawn', {
       key: this.name,
       command: [
@@ -360,6 +475,7 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
         ...this.env(networkUrl),
         SIA_DAEMON_SCRIPT: `${worktree}\\apps\\cli\\src\\index.ts`,
         SIA_DAEMON_RUNTIME: GUEST.bun,
+        ...this.appEnv,
       },
       log: `${this.dir}\\electron.log`,
     })
