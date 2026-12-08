@@ -1,5 +1,7 @@
 /*
- * Reads the signing and identity settings for a build context.
+ * Reads the signing and identity settings for a build context. The rest of
+ * this header describes the macOS build. A Windows build reads only the
+ * identity, as `windowsIdentity` says.
  *
  * Three layers, later ones winning: the committed `<context>.example.env`
  * carries the identity (bundle ids, names) and blanks for the five values
@@ -63,18 +65,28 @@ export function parseEnv(text: string): Record<string, string> {
   return out
 }
 
-export function resolveEnv(values: Record<string, string>, source: string): BuildEnv {
-  const missing = FIELDS.filter(([, key]) => !values[key]?.trim()).map(([, key]) => key)
-  if (missing.length > 0) {
-    throw new Error(`${source} is missing: ${missing.join(', ')}`)
-  }
+function requireKeys(values: Record<string, string>, keys: readonly string[], source: string) {
+  const missing = keys.filter((key) => !values[key]?.trim())
+  if (missing.length > 0) throw new Error(`${source} is missing: ${missing.join(', ')}`)
+}
+
+function updateChannelOf(values: Record<string, string>): BuildEnv['updateChannel'] {
   const channel = values.SIA_UPDATE_CHANNEL?.trim() || null
   if (channel !== null && channel !== 'beta' && channel !== 'stable') {
     throw new Error(`SIA_UPDATE_CHANNEL is ${channel}, not beta or stable`)
   }
+  return channel
+}
+
+export function resolveEnv(values: Record<string, string>, source: string): BuildEnv {
+  requireKeys(
+    values,
+    FIELDS.map(([, key]) => key),
+    source,
+  )
   const out = {
     linkCli: values.SIA_LINK_CLI?.trim() !== 'false',
-    updateChannel: channel,
+    updateChannel: updateChannelOf(values),
   } as BuildEnv
   for (const [field, key] of FIELDS) out[field] = values[key]!.trim()
   for (const [field, key] of [
@@ -98,31 +110,41 @@ export function envOverrides(
   return out
 }
 
+/** The committed example file for a context, with the `SIA_*` environment over it. */
+function contextValues(
+  context: string,
+  environment: Record<string, string | undefined>,
+  local?: string,
+): { example: string; values: Record<string, string> } {
+  const example = join(envDir, `${context}.example.env`)
+  if (!existsSync(example)) throw new Error(`No such build context: ${context}`)
+  return {
+    example,
+    values: {
+      ...parseEnv(readFileSync(example, 'utf8')),
+      ...(local ? parseEnv(readFileSync(local, 'utf8')) : {}),
+      ...envOverrides(environment),
+    },
+  }
+}
+
 /** The merged settings before validation, and where to say they came from. */
 export function readEnvValues(
   context: string,
   environment: Record<string, string | undefined>,
 ): { values: Record<string, string>; source: string } {
-  const example = join(envDir, `${context}.example.env`)
-  if (!existsSync(example)) throw new Error(`No such build context: ${context}`)
   const file = join(envDir, `${context}.env`)
-  const local = existsSync(file)
-  const overrides = envOverrides(environment)
+  const local = existsSync(file) ? file : undefined
+  const { example, values } = contextValues(context, environment, local)
   // SIA_LINK_CLI and SIA_UPDATE_CHANNEL are build switches, not signing
   // settings, so on their own they do not stand in for the env file.
+  const overrides = envOverrides(environment)
   if (!local && !FIELDS.some(([, key]) => key in overrides)) {
     throw new Error(
       `No ${context}.env in apps/desktop/env. Copy ${context}.example.env and fill in the five blanks.`,
     )
   }
-  return {
-    values: {
-      ...parseEnv(readFileSync(example, 'utf8')),
-      ...(local ? parseEnv(readFileSync(file, 'utf8')) : {}),
-      ...overrides,
-    },
-    source: local ? file : `${example} plus the SIA_* environment`,
-  }
+  return { values, source: local ?? `${example} plus the SIA_* environment` }
 }
 
 export function loadEnv(
@@ -131,4 +153,39 @@ export function loadEnv(
 ): BuildEnv {
   const { values, source } = readEnvValues(context, environment)
   return resolveEnv(values, source)
+}
+
+const IDENTITY_FIELDS = [
+  'appBundleId',
+  'extBundleId',
+  'domainId',
+  'domainDisplay',
+  'appName',
+] as const
+
+/** What a Windows build takes from a context: its identity, and none of the Apple signing settings. */
+export type WindowsIdentity = Pick<BuildEnv, (typeof IDENTITY_FIELDS)[number]>
+
+/**
+ * The identity a Windows build is named and registered under, from the
+ * committed example file with `SIA_*` variables over it. A gitignored env
+ * file exists to fill in the five Apple values, which a Windows build has no
+ * use for, so it reads none.
+ */
+export function windowsIdentity(
+  context: string,
+  environment: Record<string, string | undefined> = process.env,
+): WindowsIdentity {
+  const { example, values } = contextValues(context, environment)
+  const keys = FIELDS.filter(([field]) =>
+    (IDENTITY_FIELDS as readonly string[]).includes(field),
+  ) as Array<[(typeof IDENTITY_FIELDS)[number], string]>
+  requireKeys(
+    values,
+    keys.map(([, key]) => key),
+    example,
+  )
+  const out = {} as WindowsIdentity
+  for (const [field, key] of keys) out[field] = values[key]!.trim()
+  return out
 }

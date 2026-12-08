@@ -97,7 +97,7 @@ mock.module('electron', () => ({
 }))
 process.env.SIA_DATA_DIR = dataDir
 
-const { createWindowsIntegration } = await import('./win32')
+const { createWindowsIntegration, providerScriptPath } = await import('./win32')
 const { log } = await import('../log')
 
 const config = {
@@ -339,5 +339,19 @@ describe('the Windows folder provider, as the app runs it', () => {
     expect(platform.mountPath()).toBeNull()
     expect(platform.mount()).toEqual({ id: 'sia-dev' })
     await platform.stop()
+  })
+})
+
+describe('where the app finds the provider', () => {
+  it("runs the bundled script beside the daemon's in an installed app", () => {
+    expect(providerScriptPath(join('install', 'resources', 'app'), 'provider.js')).toBe(
+      join('install', 'resources', 'provider.js'),
+    )
+  })
+
+  it('runs the source in a checkout, whose config names no provider', () => {
+    expect(providerScriptPath(join('repo', 'apps', 'desktop'), undefined)).toBe(
+      join('repo', 'apps', 'desktop', 'native', 'windows', 'provider', 'main.ts'),
+    )
   })
 })

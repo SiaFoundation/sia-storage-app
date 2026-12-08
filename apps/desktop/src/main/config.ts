@@ -27,9 +27,10 @@ export type DesktopConfig = {
    */
   daemonBuild?: string
   /**
-   * The bundled runtime's file name, `<app name> Sync`, which is the name the
-   * daemon shows in Activity Monitor. Absent in a checkout, which has no
-   * bundled runtime.
+   * The bundled runtime's file name, `<app name> Sync`, or `<app name>
+   * Sync.exe` on Windows, which is the name the daemon shows in Activity
+   * Monitor or Task Manager. Absent in a checkout, which has no bundled
+   * runtime.
    */
   daemonRuntime?: string
   /**
@@ -37,6 +38,11 @@ export type DesktopConfig = {
    * Agent`. Absent in a checkout, which has no bundle to hold it.
    */
   finderAgent?: string
+  /**
+   * The Windows provider's bundled script, beside the daemon's. Absent in a
+   * checkout, which runs the provider from its source, and on macOS.
+   */
+  provider?: string
   /**
    * Where this build looks for its own updates. Absent unless packaging set
    * `SIA_UPDATE_CHANNEL`, which beta and prod do and dev and test do not by

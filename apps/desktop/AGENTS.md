@@ -70,7 +70,7 @@ loads nothing to serve one, so the app runs a provider process of its own for
 as long as it runs (`src/main/platform/win32.ts`). The provider is a Bun
 program in `native/windows/provider`, run under the daemon's runtime. It
 reaches Windows through Bun's FFI and a C shim Bun compiles when it connects,
-so it has no build step. It calls `app.provider` on the daemon's provider
+so it has no native build step. It calls `app.provider` on the daemon's provider
 socket, holds the daemon's mount link open, and logs to `provider.log` in the
 data directory through `@siastorage/logger`.
 
@@ -96,6 +96,15 @@ app, zip it for the updater, then wrap it in a disk image and notarize and
 staple that. It installs nothing. When `RELEASE_TAG` is set the tag is
 the version, not `package.json`: a stable `desktop/vX.Y.Z` tag is created on
 the release candidate's commit, where `package.json` still reads `X.Y.Z-rc.N`.
+
+`build/win32.ts` assembles the Windows app folder, and runs only on Windows,
+since it copies the Electron `bun install` fetched there and the Bun running
+the build, both x64: `bun run build/win32.ts <context>` from `apps/desktop`
+writes `dist/win32/<app name>`. The daemon and the provider are scripts for
+the bundled Bun runtime, and the provider compiles its C shim when it
+connects, so nothing native is built. A Windows build reads only the identity
+from the committed `<context>.example.env` and any `SIA_*` variables over it,
+since it has no Apple settings to sign with.
 
 ## Updates
 

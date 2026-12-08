@@ -17,7 +17,8 @@ import { app } from 'electron'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { closeSync, openSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { desktopConfig } from '../config'
 import { log } from '../log'
 import { buildVariant, dataDir, providerLogPath } from '../paths'
 import { windowsIcon } from './standardChrome'
@@ -56,7 +57,18 @@ const RESTART_MS = 1_000
 const RESTART_CAP_MS = 60_000
 const STEADY_MS = 60_000
 
-const providerScript = () => join(app.getAppPath(), 'native', 'windows', 'provider', 'main.ts')
+/**
+ * The bundled script beside the daemon's in an installed app, where
+ * `appPath` is `resources\app` and the scripts sit in `resources`, or the
+ * source in a checkout.
+ */
+export function providerScriptPath(appPath: string, bundled: string | undefined): string {
+  return bundled
+    ? join(dirname(appPath), bundled)
+    : join(appPath, 'native', 'windows', 'provider', 'main.ts')
+}
+
+const providerScript = () => providerScriptPath(app.getAppPath(), desktopConfig().provider)
 
 const shellPaths = () => ({
   shellSocket: join(dataDir(), 'provider.sock'),
