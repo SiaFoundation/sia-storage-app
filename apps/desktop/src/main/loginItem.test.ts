@@ -24,8 +24,11 @@ const {
   electronLoginItemSystem,
   enabledByDefault,
   OPENED_AT_LOGIN_ARG,
+  parseRegBinary,
   relaunchArgs,
   wasOpenedAtLogin,
+  windowsLaunch,
+  windowsStatus,
 } = await import('./loginItem')
 
 afterAll(() => {
@@ -43,7 +46,7 @@ function fakeSystem(initial: SystemStatus = 'not-registered') {
     onSet: (on: boolean): SystemStatus => (on ? 'enabled' : 'not-registered'),
     sets: [] as boolean[],
     settingsOpened: 0,
-    status: () => fake.current,
+    status: async () => fake.current,
     set: (on: boolean) => {
       fake.sets.push(on)
       fake.current = fake.onSet(on)
@@ -70,14 +73,14 @@ describe('enabledByDefault', () => {
 })
 
 describe('status', () => {
-  it('reads not-found as off and requires-approval as needing approval', () => {
+  it('reads not-found as off and requires-approval as needing approval', async () => {
     const system = fakeSystem('not-found')
     const item = createLoginItem({ system, enableByDefault: true, choiceFile })
-    expect(item.status()).toBe('off')
+    expect(await item.status()).toBe('off')
     system.current = 'requires-approval'
-    expect(item.status()).toBe('needs-approval')
+    expect(await item.status()).toBe('needs-approval')
     system.current = 'enabled'
-    expect(item.status()).toBe('on')
+    expect(await item.status()).toBe('on')
   })
 })
 
@@ -87,7 +90,7 @@ describe('applyDefault', () => {
     const item = createLoginItem({ system, enableByDefault: true, choiceFile })
     await item.applyDefault(hasAccount)
     expect(system.sets).toEqual([true])
-    expect(item.status()).toBe('on')
+    expect(await item.status()).toBe('on')
     expect(existsSync(choiceFile)).toBe(true)
   })
 
@@ -102,10 +105,10 @@ describe('applyDefault', () => {
   it('leaves a login item the user turned off alone', async () => {
     const system = fakeSystem('enabled')
     const item = createLoginItem({ system, enableByDefault: true, choiceFile })
-    item.set(false)
+    await item.set(false)
     await item.applyDefault(hasAccount)
     expect(system.sets).toEqual([false])
-    expect(item.status()).toBe('off')
+    expect(await item.status()).toBe('off')
   })
 
   it('leaves the switch off when the user turns it off while the account check is pending', async () => {
@@ -113,11 +116,24 @@ describe('applyDefault', () => {
     const item = createLoginItem({ system, enableByDefault: true, choiceFile })
     const account = Promise.withResolvers<boolean>()
     const applying = item.applyDefault(() => account.promise)
-    item.set(false)
+    await item.set(false)
     account.resolve(true)
     await applying
     expect(system.sets).toEqual([false])
-    expect(item.status()).toBe('off')
+    expect(await item.status()).toBe('off')
+  })
+
+  it('leaves the switch off when the user turns it off while the status is being read', async () => {
+    const system = fakeSystem()
+    const reading = Promise.withResolvers<SystemStatus>()
+    system.status = () => reading.promise
+    const item = createLoginItem({ system, enableByDefault: true, choiceFile })
+    const applying = item.applyDefault(hasAccount)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const turningOff = item.set(false)
+    reading.resolve('not-registered')
+    await Promise.all([applying, turningOff])
+    expect(system.sets).toEqual([false])
   })
 
   it('asks for the account only while the default is still to apply', async () => {
@@ -148,87 +164,145 @@ describe('applyDefault', () => {
 })
 
 describe('set', () => {
-  it('answers with the status the system reports after the change', () => {
+  it('answers with the status the system reports after the change', async () => {
     const system = fakeSystem()
     system.onSet = () => 'not-found'
     const item = createLoginItem({ system, enableByDefault: false, choiceFile })
-    expect(item.set(true)).toBe('off')
+    expect(await item.set(true)).toBe('off')
   })
 
-  it('opens System Settings when turning on a login item the user turned off there', () => {
+  it('opens System Settings when turning on a login item the user turned off there', async () => {
     const system = fakeSystem('requires-approval')
     system.onSet = () => 'requires-approval'
     const item = createLoginItem({ system, enableByDefault: false, choiceFile })
-    expect(item.set(true)).toBe('needs-approval')
+    expect(await item.set(true)).toBe('needs-approval')
     expect(system.settingsOpened).toBe(1)
   })
 })
 
 /**
  * Electron's calls on Windows, against a stand-in for the Run registry entry
- * that answers `openAtLogin` only when asked with the arguments it was set
- * with, as Electron does.
+ * that answers `openAtLogin` only when asked with the program and arguments
+ * it was set with, as Electron does, and for the entry's StartupApproved
+ * value, which Settings writes when the user switches the entry.
  */
-function fakeWindowsElectron() {
+function fakeWindows() {
   const fake = {
-    entry: null as { args: string[] } | null,
-    /** Set when the user turned the entry off in Settings > Apps > Startup. */
-    turnedOff: false,
-    getLoginItemSettings: (options?: { args?: string[] }) => {
-      const args = options?.args ?? []
-      return {
-        openAtLogin: fake.entry !== null && fake.entry.args.join(' ') === args.join(' '),
-        executableWillLaunchAtLogin: fake.entry !== null && !fake.turnedOff,
-      } as Electron.LoginItemSettings
-    },
+    entry: null as { path: string; args: string[]; name: string } | null,
+    /** The StartupApproved value, absent until Settings writes one. */
+    approval: null as Uint8Array | null,
+    getLoginItemSettings: (options?: { path?: string; args?: string[] }) =>
+      ({
+        openAtLogin:
+          fake.entry !== null &&
+          fake.entry.path === options?.path &&
+          fake.entry.args.join(' ') === (options?.args ?? []).join(' '),
+      }) as Electron.LoginItemSettings,
     setLoginItemSettings: (settings: Electron.Settings) => {
-      fake.entry = settings.openAtLogin ? { args: settings.args ?? [] } : null
+      fake.entry = settings.openAtLogin
+        ? { path: settings.path ?? '', args: settings.args ?? [], name: settings.name ?? '' }
+        : null
       // Electron's `enabled` defaults to true, which approves the entry again.
-      if (settings.openAtLogin && settings.enabled !== false) fake.turnedOff = false
+      if (settings.openAtLogin && settings.enabled !== false) fake.approval = null
     },
+    readApproval: async (name: string) => (fake.entry?.name === name ? fake.approval : null),
   }
   return fake
 }
 
+const AUMID = 'com.squirrel.SiaStorageApp.SiaStorage'
+const APP_EXE = 'C:\\Users\\pat\\AppData\\Local\\SiaStorage\\app-1.2.0\\SiaStorage.exe'
+const LAUNCHER = 'C:\\Users\\pat\\AppData\\Local\\SiaStorage\\SiaStorage.exe'
+const TURNED_OFF = Uint8Array.from([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+const TURNED_ON = Uint8Array.from([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+function windowsItem(
+  fake: ReturnType<typeof fakeWindows>,
+  opts: { enableByDefault?: boolean; openSettings?: () => void } = {},
+) {
+  const system = electronLoginItemSystem('win32', fake, opts.openSettings ?? (() => {}), {
+    launch: windowsLaunch(LAUNCHER, AUMID),
+    readApproval: fake.readApproval,
+  })
+  return createLoginItem({ system, enableByDefault: opts.enableByDefault ?? false, choiceFile })
+}
+
 describe('the login item on Windows', () => {
-  it('registers with the startup argument and reads back on, then off', () => {
-    const electron = fakeWindowsElectron()
-    const system = electronLoginItemSystem('win32', electron, () => {})
-    const item = createLoginItem({ system, enableByDefault: false, choiceFile })
-    expect(item.status()).toBe('off')
+  it('registers the program it is given, with the startup argument, under the AppUserModelID', async () => {
+    const fake = fakeWindows()
+    const item = windowsItem(fake)
+    expect(await item.status()).toBe('off')
 
-    expect(item.set(true)).toBe('on')
-    expect(electron.entry).toEqual({ args: [OPENED_AT_LOGIN_ARG] })
+    expect(await item.set(true)).toBe('on')
+    expect(fake.entry).toEqual({
+      path: LAUNCHER,
+      args: [OPENED_AT_LOGIN_ARG],
+      name: AUMID,
+    })
 
-    expect(item.set(false)).toBe('off')
-    expect(electron.entry).toBeNull()
+    expect(await item.set(false)).toBe('off')
+    expect(fake.entry).toBeNull()
   })
 
-  it('reads an entry turned off in Settings as needing approval, and the switch turns it back on', () => {
-    const electron = fakeWindowsElectron()
-    electron.entry = { args: [OPENED_AT_LOGIN_ARG] }
-    electron.turnedOff = true
-    let settingsOpened = 0
-    const system = electronLoginItemSystem('win32', electron, () => settingsOpened++)
-    const item = createLoginItem({ system, enableByDefault: false, choiceFile })
-    expect(item.status()).toBe('needs-approval')
+  it('reads an entry with no StartupApproved value as on, as Windows runs it', async () => {
+    const fake = fakeWindows()
+    const item = windowsItem(fake)
+    await item.set(true)
 
-    expect(item.set(true)).toBe('on')
+    expect(fake.approval).toBeNull()
+    expect(await item.status()).toBe('on')
+  })
+
+  it('reads an entry turned off in Settings as needing approval, and the switch turns it back on', async () => {
+    const fake = fakeWindows()
+    let settingsOpened = 0
+    const item = windowsItem(fake, { openSettings: () => settingsOpened++ })
+    await item.set(true)
+    fake.approval = TURNED_OFF
+    expect(await item.status()).toBe('needs-approval')
+
+    expect(await item.set(true)).toBe('on')
     expect(settingsOpened).toBe(0)
   })
 
-  it('turns on by default the first time the PC has an account', async () => {
-    const electron = fakeWindowsElectron()
-    const system = electronLoginItemSystem('win32', electron, () => {})
-    const item = createLoginItem({ system, enableByDefault: true, choiceFile })
-    await item.applyDefault(hasAccount)
-    expect(item.status()).toBe('on')
+  it('refuses to stand up on Windows without the Run entry', () => {
+    expect(() => electronLoginItemSystem('win32', fakeWindows(), () => {})).toThrow(/Run entry/)
   })
 
-  it('tells a launch at login from the startup argument', () => {
-    const electron = fakeWindowsElectron()
-    expect(wasOpenedAtLogin('win32', electron, ['Sia Storage.exe', OPENED_AT_LOGIN_ARG])).toBe(true)
-    expect(wasOpenedAtLogin('win32', electron, ['Sia Storage.exe'])).toBe(false)
+  it("reads the status from Electron's answer and the value together", () => {
+    expect(windowsStatus(false, null)).toBe('not-registered')
+    expect(windowsStatus(false, TURNED_OFF)).toBe('not-registered')
+    expect(windowsStatus(true, null)).toBe('enabled')
+    expect(windowsStatus(true, new Uint8Array())).toBe('enabled')
+    expect(windowsStatus(true, TURNED_ON)).toBe('enabled')
+    expect(windowsStatus(true, TURNED_OFF)).toBe('requires-approval')
+    expect(windowsStatus(true, Uint8Array.from([1, 0]))).toBe('requires-approval')
+  })
+
+  it('reads the value out of what reg.exe prints', () => {
+    const output =
+      '\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n' +
+      `    ${AUMID}    REG_BINARY    030000004A2B1C00\r\n\r\n`
+
+    expect(parseRegBinary(output, AUMID)).toEqual(
+      Uint8Array.from([3, 0, 0, 0, 0x4a, 0x2b, 0x1c, 0]),
+    )
+    expect(parseRegBinary(output, `${AUMID}.Beta`)).toBeNull()
+    expect(parseRegBinary('', AUMID)).toBeNull()
+    expect(parseRegBinary(`    ${AUMID}    REG_BINARY    03zz`, AUMID)).toBeNull()
+  })
+
+  it('turns on by default the first time the PC has an account', async () => {
+    const fake = fakeWindows()
+    const item = windowsItem(fake, { enableByDefault: true })
+    await item.applyDefault(hasAccount)
+    expect(await item.status()).toBe('on')
+  })
+
+  it('tells a launch at login from the startup argument the launcher passes on', () => {
+    const fake = fakeWindows()
+    expect(wasOpenedAtLogin('win32', fake, [APP_EXE, OPENED_AT_LOGIN_ARG])).toBe(true)
+    expect(wasOpenedAtLogin('win32', fake, [APP_EXE])).toBe(false)
   })
 
   it('leaves macOS to say whether it opened the app at login', () => {

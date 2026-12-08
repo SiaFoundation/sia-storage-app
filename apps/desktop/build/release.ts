@@ -8,6 +8,9 @@
  * form. The workflow in .github/workflows/release-desktop.yml runs it once
  * for each app a `desktop/v*` tag builds, with RELEASE_TAG and SIA_CONTEXT set.
  *
+ * On Windows it builds that app's Squirrel installer instead, through
+ * `windowsRelease` in `win32.ts`, from the same tag and context.
+ *
  * The tag is the version, not package.json. A stable tag is created on the
  * release candidate's own commit, where package.json still reads X.Y.Z-rc.N,
  * so a build that read the file would ship the rc version under the stable
@@ -32,6 +35,7 @@ import {
   writeNotaryKey,
 } from './notarize'
 import { sign } from './sign'
+import { windowsRelease } from './win32'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -86,6 +90,20 @@ export async function buildSigned(env: BuildEnv, options?: BuildOptions): Promis
   })
 }
 
+/** The context and version a release builds, from the context asked for and the tag. */
+export function releaseTarget(
+  requested: string | undefined,
+  tag: string | undefined,
+): { context: string; version: string } {
+  const context = requested ?? (tag ? contextsForTag(tag)[0] : undefined)
+  if (!context) throw new Error('No build context: pass one, or set RELEASE_TAG')
+  if (tag && !(contextsForTag(tag) as string[]).includes(context)) {
+    throw new Error(`${tag} builds ${contextsForTag(tag).join(' and ')}, not ${context}`)
+  }
+  if (tag) assertTagMatchesPackage(tag, APP_VERSION)
+  return { context, version: tag ? versionForTag(tag) : APP_VERSION }
+}
+
 export async function release(input: {
   context?: string
   tag?: string
@@ -94,13 +112,7 @@ export async function release(input: {
   environment: Record<string, string | undefined>
 }): Promise<{ dmgPath: string; zipPath: string }> {
   const { tag, environment } = input
-  const context = input.context ?? (tag ? contextsForTag(tag)[0] : undefined)
-  if (!context) throw new Error('No build context: pass one, or set RELEASE_TAG')
-  if (tag && !(contextsForTag(tag) as string[]).includes(context)) {
-    throw new Error(`${tag} builds ${contextsForTag(tag).join(' and ')}, not ${context}`)
-  }
-  const version = tag ? versionForTag(tag) : APP_VERSION
-  if (tag) assertTagMatchesPackage(tag, APP_VERSION)
+  const { context, version } = releaseTarget(input.context, tag)
 
   // The env file or the environment may name the identity; a blank means the
   // keychain holds exactly one Developer ID certificate, which is CI's case.
@@ -157,14 +169,34 @@ export async function release(input: {
 }
 
 if (import.meta.main) {
-  const { dmgPath, zipPath } = await release({
-    context: process.argv[2] ?? (process.env.SIA_CONTEXT?.trim() || undefined),
-    tag: process.env.RELEASE_TAG?.trim() || undefined,
-    buildNumber: process.env.SIA_BUILD_NUMBER?.trim() || undefined,
-    notarize: process.env.DRY_RUN !== 'true',
-    environment: process.env,
-  })
-  console.log(`\nImage: ${dmgPath}\nUpdate: ${zipPath}`)
+  const context = process.argv[2] ?? (process.env.SIA_CONTEXT?.trim() || undefined)
+  const tag = process.env.RELEASE_TAG?.trim() || undefined
+  const buildNumber = process.env.SIA_BUILD_NUMBER?.trim() || undefined
   const output = process.env.GITHUB_OUTPUT
-  if (output) appendFileSync(output, `dmg=${dmgPath}\nzip=${zipPath}\n`)
+  if (process.platform === 'win32') {
+    const installer = await windowsRelease({
+      ...releaseTarget(context, tag),
+      buildNumber,
+      environment: process.env,
+    })
+    console.log(
+      `\nInstaller: ${installer.setup}\nPackage: ${installer.nupkg}\nRelease list: ${installer.releases}`,
+    )
+    if (output) {
+      appendFileSync(
+        output,
+        `setup=${installer.setup}\nnupkg=${installer.nupkg}\nreleases=${installer.releases}\n`,
+      )
+    }
+  } else {
+    const { dmgPath, zipPath } = await release({
+      context,
+      tag,
+      buildNumber,
+      notarize: process.env.DRY_RUN !== 'true',
+      environment: process.env,
+    })
+    console.log(`\nImage: ${dmgPath}\nUpdate: ${zipPath}`)
+    if (output) appendFileSync(output, `dmg=${dmgPath}\nzip=${zipPath}\n`)
+  }
 }

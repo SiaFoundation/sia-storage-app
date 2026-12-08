@@ -82,6 +82,7 @@
     "@ubjs/core@0.31.0-6": "patches/@ubjs%2Fcore@0.31.0-6.patch"
   },
   "trustedDependencies": [
-    "electron"
+    "electron",
+    "electron-winstaller"
   ]
 }

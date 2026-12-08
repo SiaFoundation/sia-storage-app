@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SquirrelWindowsOptions } from 'electron-winstaller'
 import { windowsIdentity } from './env'
 import {
+  makeInstaller,
   peMachine,
+  squirrelPackageName,
   windowsAppIcon,
+  windowsAppUserModelId,
   windowsConfig,
   windowsExecutableName,
   windowsFileVersion,
+  windowsReleaseFiles,
+  windowsRelease,
   windowsRuntimeName,
 } from './win32'
 
@@ -87,7 +96,118 @@ describe('the Windows app folder', () => {
       daemonBuild: '1.2.0+41.abc.1234',
       daemonRuntime: 'Sia Storage Beta Sync.exe',
       provider: 'provider.js',
+      appUserModelId: 'com.squirrel.SiaStorageBetaApp.SiaStorageBeta',
     })
+  })
+})
+
+describe('the Windows installer', () => {
+  it('names the Squirrel package and the shortcut id after the app', () => {
+    expect(squirrelPackageName('Sia Storage Beta')).toBe('SiaStorageBetaApp')
+    expect(windowsAppUserModelId('Sia Storage')).toBe('com.squirrel.SiaStorageApp.SiaStorage')
+  })
+
+  it('gives no context a package id that begins another, which Squirrel would read as one package', () => {
+    const ids = ['prod', 'beta', 'dev', 'test'].map((context) =>
+      squirrelPackageName(windowsIdentity(context, {}).appName),
+    )
+    for (const id of ids) {
+      expect(ids.filter((other) => other !== id && other.startsWith(id))).toEqual([])
+    }
+  })
+
+  it('names the beta and shipping files of one release apart', () => {
+    expect(windowsReleaseFiles('Sia Storage Beta', '1.2.0')).toEqual({
+      setup: 'Sia-Storage-Beta-1.2.0-x64-setup.exe',
+      releases: 'Sia-Storage-Beta-1.2.0-x64-RELEASES',
+      nupkg: 'SiaStorageBetaApp-1.2.0-full.nupkg',
+    })
+    expect(windowsReleaseFiles('Sia Storage', '1.2.0').setup).toBe(
+      'Sia-Storage-1.2.0-x64-setup.exe',
+    )
+  })
+
+  it('names the package with the prerelease NuGet accepts', () => {
+    expect(windowsReleaseFiles('Sia Storage Beta', '1.2.0-rc.3').nupkg).toBe(
+      'SiaStorageBetaApp-1.2.0-rc3-full.nupkg',
+    )
+  })
+})
+
+describe('packing the installer', () => {
+  const identity = windowsIdentity('beta', {})
+  const build = { appDir: 'C:\\build\\Sia Storage Beta', executable: '', version: '1.2.0' }
+
+  /** Stands in for Squirrel, writing the files it writes, less any named in `skip`. */
+  function fakePack(skip: string[] = []) {
+    const calls: SquirrelWindowsOptions[] = []
+    const pack = async (options: SquirrelWindowsOptions) => {
+      calls.push(options)
+      mkdirSync(options.outputDirectory!, { recursive: true })
+      const written = [options.setupExe!, 'SiaStorageBetaApp-1.2.0-full.nupkg', 'RELEASES']
+      for (const name of written.filter((name) => !skip.includes(name))) {
+        writeFileSync(join(options.outputDirectory!, name), name)
+      }
+    }
+    return { calls, pack }
+  }
+
+  async function withOutDir(run: (outDir: string) => Promise<void>) {
+    const outDir = mkdtempSync(join(tmpdir(), 'sia-installer-'))
+    try {
+      await run(outDir)
+    } finally {
+      rmSync(outDir, { recursive: true, force: true })
+    }
+  }
+
+  it('names the release list after the app, and packs unsigned without a signing vendor folder', async () => {
+    await withOutDir(async (outDir) => {
+      const { calls, pack } = fakePack()
+      const installer = await makeInstaller(identity, build, { pack, outDir })
+
+      expect(calls[0]).toMatchObject({
+        appDirectory: build.appDir,
+        name: 'SiaStorageBetaApp',
+        exe: 'SiaStorageBeta.exe',
+        setupExe: 'Sia-Storage-Beta-1.2.0-x64-setup.exe',
+        noDelta: true,
+        noMsi: true,
+      })
+      expect(calls[0]!.signWithParams).toBeUndefined()
+      expect(calls[0]!.vendorDirectory).toBeUndefined()
+      expect(installer.releases).toBe(join(outDir, 'Sia-Storage-Beta-1.2.0-x64-RELEASES'))
+      expect(existsSync(installer.releases)).toBe(true)
+      expect(existsSync(join(outDir, 'RELEASES'))).toBe(false)
+    })
+  })
+
+  it('has Squirrel sign what it makes through the signing vendor folder', async () => {
+    await withOutDir(async (outDir) => {
+      const { calls, pack } = fakePack()
+      await makeInstaller(identity, build, { pack, outDir, signingVendor: 'C:\\vendor' })
+      expect(calls[0]).toMatchObject({ vendorDirectory: 'C:\\vendor' })
+      expect(calls[0]!.signWithParams).toBeTruthy()
+    })
+  })
+
+  it('fails when Squirrel wrote no Setup.exe, rather than release without one', async () => {
+    await withOutDir(async (outDir) => {
+      const { pack } = fakePack(['Sia-Storage-Beta-1.2.0-x64-setup.exe'])
+      await expect(makeInstaller(identity, build, { pack, outDir })).rejects.toThrow(
+        /Squirrel wrote no .*setup\.exe/,
+      )
+    })
+  })
+
+  it('refuses a partial set of signing variables before it builds anything', async () => {
+    await expect(
+      windowsRelease({
+        context: 'beta',
+        version: '1.2.0',
+        environment: { AZURE_KEY_VAULT_URI: 'https://vault.example' },
+      }),
+    ).rejects.toThrow(/missing AZURE_CLIENT_ID/)
   })
 })
 

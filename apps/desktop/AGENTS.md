@@ -97,14 +97,41 @@ staple that. It installs nothing. When `RELEASE_TAG` is set the tag is
 the version, not `package.json`: a stable `desktop/vX.Y.Z` tag is created on
 the release candidate's commit, where `package.json` still reads `X.Y.Z-rc.N`.
 
-`build/win32.ts` assembles the Windows app folder, and runs only on Windows,
-since it copies the Electron `bun install` fetched there and the Bun running
-the build, both x64: `bun run build/win32.ts <context>` from `apps/desktop`
-writes `dist/win32/<app name>`. The daemon and the provider are scripts for
-the bundled Bun runtime, and the provider compiles its C shim when it
-connects, so nothing native is built. A Windows build reads only the identity
-from the committed `<context>.example.env` and any `SIA_*` variables over it,
-since it has no Apple settings to sign with.
+`build/win32.ts` builds the Windows app and its installer, and runs only on
+Windows, since it copies the Electron `bun install` fetched there and the Bun
+running the build, both x64: `bun run build/win32.ts <context>` from
+`apps/desktop` writes the app folder to `dist/win32/<app name>`, and
+Setup.exe, the full package and the release list to
+`dist/win32/<app name> installer`. On Windows, `build/release.ts` runs the
+same build for a tag. The daemon and the provider are scripts for the bundled
+Bun runtime, and the provider compiles its C shim when it connects, so nothing
+native is built. A Windows build reads only the identity from the committed
+`<context>.example.env` and any `SIA_*` variables over it, since it has no
+Apple settings to sign with. With the five `AZURE_*` variables set,
+`build/windowsSign.ts` signs it with the Foundation's certificate in Azure Key
+Vault, as SiaFoundation/desktop does, and without the vault or certificate
+named it is unsigned. Squirrel signs the launcher, its `Update.exe` and
+Setup.exe while it packs, through a stand-in signtool.exe
+(`build/squirrelSigntool.ts`).
+
+The installer is Squirrel.Windows. Setup.exe installs per user under
+`%LOCALAPPDATA%\<package>`, each version in its own `app-<version>` folder
+beside Squirrel's `Update.exe` and a launcher named as the app's executable,
+which the Start menu shortcut and the login item start. Squirrel runs the new
+version with `--squirrel-install` or `--squirrel-updated` first, and
+uninstalling runs it with `--squirrel-uninstall`, which `src/main/squirrel.ts`
+handles without starting the app: once Squirrel has stopped the app, the
+daemon and the provider, it has the provider take the File Explorer folder
+down, since files left at its name with no sync root registered make the next
+install's provider refuse the folder as taken. The uninstall also deletes
+the library 20 seconds later, which signs the PC out, unless a CLI daemon is
+running on it by then or the File Explorer folder is still there without
+the provider's teardown record, the rules signing out follows. The shipping app
+shares `~/.sia` with the CLI, so files added with the CLI that had not
+uploaded go with it, while the folder's own stay with the teardown. Each
+context's Squirrel package id ends in `App`, because Squirrel takes every
+process whose path starts with its package folder's path as its
+own, and `SiaStorage` would otherwise take the beta's.
 
 ## Updates
 
@@ -114,7 +141,9 @@ accepts only a bundle meeting the running one's code signing requirement, and
 that requirement names the bundle id and the team. That is why a stable tag
 builds the beta app as well as the shipping one: a beta install takes every
 desktop release, and could not take a shipping zip. dev and test builds name
-no `SIA_UPDATE_CHANNEL` by default, so they never check.
+no `SIA_UPDATE_CHANNEL` by default, so they never check. The Windows app does
+not update itself yet: its packaging writes no update settings, since
+Squirrel.Windows takes another kind of feed than the one `updates.ts` serves.
 
 An update swaps the bundle under a daemon and an extension that may both
 outlive it, and the daemon refuses a handshake from an extension built for

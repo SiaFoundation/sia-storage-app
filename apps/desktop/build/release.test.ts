@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'bun:test'
-import { releaseFileName } from './darwin'
+import { APP_VERSION, releaseFileName } from './darwin'
 import { developerIdIdentityFrom } from './identity'
 import { notaryKeyFrom, parseSubmission } from './notarize'
-import { assertTagMatchesPackage, contextsForTag, versionForTag } from './release'
+import { assertTagMatchesPackage, contextsForTag, releaseTarget, versionForTag } from './release'
 
 describe('the release file names', () => {
   it.each([
@@ -112,5 +112,30 @@ describe('the release tag', () => {
     expect(() => assertTagMatchesPackage('desktop/v1.2.0', '1.2.0-rc.3')).not.toThrow()
     expect(() => assertTagMatchesPackage('desktop/v1.2.0', '1.2.0')).not.toThrow()
     expect(() => assertTagMatchesPackage('desktop/v1.3.0', '1.2.0-rc.3')).toThrow(/does not match/)
+  })
+})
+
+describe('what a release builds', () => {
+  const stable = `desktop/v${APP_VERSION.replace(/-rc\.\d+$/, '')}`
+
+  it("builds the tag's version, and the first app it names when given no context", () => {
+    expect(releaseTarget(undefined, stable)).toEqual({
+      context: 'prod',
+      version: APP_VERSION.replace(/-rc\.\d+$/, ''),
+    })
+    expect(releaseTarget('beta', stable).context).toBe('beta')
+  })
+
+  it("builds package.json's version for a context given without a tag", () => {
+    expect(releaseTarget('test', undefined)).toEqual({ context: 'test', version: APP_VERSION })
+  })
+
+  it('refuses an app the tag does not build, and a build with neither', () => {
+    expect(() => releaseTarget('prod', 'desktop/v9.9.9-rc.0')).toThrow(/builds beta, not prod/)
+    expect(() => releaseTarget(undefined, undefined)).toThrow(/No build context/)
+  })
+
+  it("refuses a tag that does not match package.json's version", () => {
+    expect(() => releaseTarget('beta', 'desktop/v9.9.9')).toThrow(/does not match/)
   })
 })

@@ -44,6 +44,13 @@ export type DesktopConfig = {
    */
   provider?: string
   /**
+   * The AppUserModelID of the Start menu shortcut Squirrel creates for the
+   * Windows app, `com.squirrel.<package>.<executable without .exe>`. Windows attributes a
+   * notification to the shortcut carrying the id the app runs under. Absent
+   * in a checkout and on macOS.
+   */
+  appUserModelId?: string
+  /**
    * Where this build looks for its own updates. Absent unless packaging set
    * `SIA_UPDATE_CHANNEL`, which beta and prod do and dev and test do not by
    * default, and from a source run.
