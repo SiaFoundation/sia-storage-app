@@ -11,7 +11,7 @@ Route by whether the author must act before merge:
 | Finding                                                     | Goes                |
 | ----------------------------------------------------------- | ------------------- |
 | Important, or a defect this diff introduced                 | its own thread      |
-| A missing changeset                                         | its own thread      |
+| A missing changeset for a change that reaches a release     | its own thread      |
 | A one-platform change whose changeset has no `platforms:`   | its own thread      |
 | Everything else: nits, cleanup, code the diff only revealed | one summary comment |
 | The linter, formatter or type checker catches it            | nowhere             |
@@ -47,7 +47,11 @@ are never Important.
 - A description or changeset claiming behaviour the diff does not contain, a
   codebase term used without saying what it is, or context the reader lacks.
 - A user-facing app change, or a `core`/`logger` API change, with no
-  changeset. `Closes` only on a stack's last PR.
+  changeset. `Closes` only on a stack's last PR. A change gets one changeset, not
+  each PR: a step of a feature still being built over several PRs, a fix to
+  code no release has shipped, or a follow-up an existing changeset already
+  covers needs none. Flag it only where the change reaches a release with no
+  changeset describing it.
 - A changed query filter, join or order: `bun --cwd apps/benchmark bench`,
   and no filter or sort on an unindexed column. A change to
   `apps/benchmark/baseline/structure.json` that adds statements or a full
