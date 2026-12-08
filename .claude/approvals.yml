@@ -33,6 +33,7 @@ rules:
   - purpose: "Code, scripts, CI and config take one review when Claude rates them low risk, and two otherwise."
     paths: ["**", "!@one_review_paths"]
     verdict: { claude: comments, seats: [{ count: 2, from: "@reviewers" }] }
+    findings: { resolution: { claude/code_review: humans } }
     reuse:
       seats: "claude/diff <= same_intent"
       repo/change_risk: "claude/diff <= same_intent"
@@ -44,6 +45,7 @@ rules:
   - purpose: "Docs and tests take one review."
     paths: ["@one_review_paths"]
     use: ["@one_review"]
+    findings: { resolution: { claude/code_review: humans } }
     reuse: { seats: "claude/diff <= same_intent" }
 
   # Migrations define the database schema. encoding/ defines the wire format:
@@ -63,3 +65,11 @@ rules:
     paths: ["**/.claude/**", "**/REVIEW.md", "AGENTS.md", "CLAUDE.md", "**/.gitattributes", "**/.gitmodules", "**/CODEOWNERS"]
     nested: inherit
     use: ["@two_reviews"]
+
+  # A person with write access, the author too, may dismiss a Claude finding
+  # by resolving its thread, and once every blocking one is resolved the
+  # review counts as passed. Not on the review rules, so a change that loosens
+  # them cannot get through by dismissing what Claude says about it.
+  - purpose: "Nobody may dismiss a Claude finding on the review rules."
+    paths: ["**/.claude/**", "**/REVIEW.md", "AGENTS.md", "CLAUDE.md", "**/.gitattributes", "**/.gitmodules", "**/CODEOWNERS"]
+    findings: { resolution: nobody }
