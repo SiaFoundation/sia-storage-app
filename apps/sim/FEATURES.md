@@ -419,7 +419,8 @@ bun sim device expect phone --label Menu
   `windows/peer-rename-and-delete-reach-explorer`,
   `windows/peer-folder-rename-keeps-explorer-copies`,
   `windows/peer-changes-wait-for-an-open-file`,
-  `windows/save-while-reading`, `windows/large-file-read-writes-it-once`,
+  `windows/save-while-reading`, `windows/save-while-sending-keeps-the-save`,
+  `windows/large-file-read-writes-it-once`,
   `windows/sign-out-waits-on-an-open-file`,
   `windows/sign-out-removes-a-large-folder`
 - Windows: `bun sim up --cli laptop --windows win` runs the app in the VM with

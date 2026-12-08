@@ -320,10 +320,12 @@ the same for its File Explorer folder, `explorerList()`, `explorerRead()`,
 `explorerWrite()`, `explorerRename()` and `explorerRemove()`, with
 `explorerRecycle()`, which deletes a file to the Recycle Bin as File
 Explorer's Delete does, `explorerHash()`, which hashes a file in the VM that
-is too large to bring to this Mac, and `holdOpen()` and `release()`, which
-have a program keep a file open that nobody else may rename or delete. Each
-of these is an ordinary file operation made in the VM by the agent, which
-reaches the app's provider through Windows. `freeUpSpace()` and
+is too large to bring to this Mac, `holdOpen()` and `release()`, which
+have a program keep a file open that nobody else may rename or delete, and
+`saveTwiceWhileSending()`, which saves a file twice in place keeping its size
+and modified time, the second time once the provider has a copy of the first
+in its handoff folder. Each of these is an ordinary file operation made in
+the VM by the agent, which reaches the app's provider through Windows. `freeUpSpace()` and
 `keepOnDevice()` choose those commands from File Explorer's own menu for the
 file. `killDaemon()` kills the daemon by the pid its lock file holds, which
 `daemonPid()` reads, and leaves the app to start another. `diskWritten()`

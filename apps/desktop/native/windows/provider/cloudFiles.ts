@@ -58,18 +58,30 @@ export type CloudFiles = {
   poll(): CloudEvent | 'dropped' | null
   /** Creates a placeholder with no bytes at `path`. False when the name is taken. */
   create(path: string, placeholder: Placeholder): boolean
-  /** Makes a plain file or folder a placeholder, keeping its bytes on disk. */
-  convert(path: string, identity: string, inSync: boolean): void
+  /**
+   * Makes a plain file or folder a placeholder, keeping its bytes on disk.
+   * With `usn`, as `update` takes it, false for a file changed since.
+   */
+  convert(path: string, identity: string, inSync: boolean, usn?: bigint | null): boolean
   /**
    * Gives a placeholder a new identity and in-sync state. With `dehydrate`
    * it also takes the new size and times and drops the bytes on disk, which
    * the system refuses for a pinned file. With `verify` the system refuses it
    * for a file written to since it was marked in sync, in the same call, so a
-   * save landing after the caller looked is never dropped. False when the
-   * file is in use or `verify` refused it. A refusal `verify` did not ask
-   * for, such as dehydrating a pinned file, throws.
+   * save landing after the caller looked is never dropped. With `usn`, as
+   * `usn` took it, it is not made for a file whose USN has moved since, which
+   * a write does and which `verify` cannot see in a file already out of sync.
+   * A null `usn`, one Windows did not give, checks nothing. False when the
+   * file is in use, `verify` refused it or the USN moved. A refusal neither
+   * asked for, such as dehydrating a pinned file, throws.
    */
-  update(path: string, placeholder: Placeholder, dehydrate?: boolean, verify?: boolean): boolean
+  update(
+    path: string,
+    placeholder: Placeholder,
+    dehydrate?: boolean,
+    verify?: boolean,
+    usn?: bigint | null,
+  ): boolean
   /**
    * Removes a placeholder's bytes from disk. `refused` for a file the system
    * keeps, one that is pinned or not in sync, and `busy` for one in use or
@@ -82,6 +94,18 @@ export type CloudFiles = {
   transfer(event: CloudEvent, data: Uint8Array, offset: number): void
   /** Fails a fetch from `offset` on, so the read that caused it fails now. */
   failTransfer(event: CloudEvent, offset: number, length: number): void
+  /**
+   * The file's update sequence number, which NTFS moves when the file is
+   * written to, its attributes or placeholder change, or a program that
+   * changed it closes it. Taking it moves it too, since it is taken by
+   * writing a close record for the file. NTFS moves a file's USN for a change
+   * only the first time that kind of change is made since the file's last
+   * close record, so a USN merely read would not move for a second write
+   * through a handle that has written already. Null when the file cannot be
+   * opened or Windows does not give it, as on a volume whose change journal
+   * is off.
+   */
+  usn(path: string): bigint | null
   /** A placeholder's identity and in-sync state. Null for a plain or missing file. */
   placeholder(path: string): { identity: string; inSync: boolean } | null
   /** Null for a missing file. */
@@ -135,6 +159,10 @@ const NOT_IN_SYNC = 0x80070179
 const KEPT_BY_THE_SYSTEM = [0x80070188, NOT_IN_SYNC]
 /** ERROR_ALREADY_EXISTS and ERROR_FILE_EXISTS. */
 const NAME_TAKEN = [0x800700b7, 0x80070050]
+/** FSCTL_READ_FILE_USN_DATA. */
+const READ_FILE_USN_DATA = 0x900eb
+/** FSCTL_WRITE_USN_CLOSE_RECORD. */
+const WRITE_USN_CLOSE_RECORD = 0x900ef
 
 function check(what: string, code: number): void {
   if (code !== 0) throw new Error(`${what} failed with 0x${(code >>> 0).toString(16)}`)
@@ -216,6 +244,10 @@ export function connectCloudFiles(root: string): CloudFiles {
     CloseHandle: { args: ['i64'], returns: 'i32' },
     GetFileAttributesW: { args: ['ptr'], returns: 'u32' },
     SetFileAttributesW: { args: ['ptr', 'u32'], returns: 'i32' },
+    DeviceIoControl: {
+      args: ['i64', 'u32', 'ptr', 'u32', 'ptr', 'u32', 'ptr', 'ptr'],
+      returns: 'i32',
+    },
   }).symbols
 
   // CF_CALLBACK_REGISTRATION for each callback, and the entry that ends the table.
@@ -260,6 +292,39 @@ export function connectCloudFiles(root: string): CloudFiles {
     } finally {
       kernel.CloseHandle(handle)
     }
+  }
+
+  /** The USN of the file `handle` is open on, or null where Windows does not answer. */
+  function readUsn(handle: bigint): bigint | null {
+    // READ_FILE_USN_DATA asking for a USN_RECORD_V2, whose USN is at byte 24,
+    // with room after it for the longest name.
+    const versions = Buffer.from([2, 0, 2, 0])
+    const record = Buffer.alloc(1024)
+    const returned = Buffer.alloc(4)
+    const ok = kernel.DeviceIoControl(
+      handle,
+      READ_FILE_USN_DATA,
+      ptr(versions),
+      versions.length,
+      ptr(record),
+      record.length,
+      ptr(returned),
+      null,
+    )
+    return ok ? record.readBigInt64LE(24) : null
+  }
+
+  /**
+   * Whether the file `handle` is open on has a USN other than `usn`. The
+   * provider compares USNs itself rather than passing one to Windows.
+   * CfUpdatePlaceholder writes a close record for the file before it
+   * compares the USN it is given, so it refuses every USN a caller can have
+   * taken, and CfConvertToPlaceholder accepts any. Read on the handle the
+   * call is then made on, this leaves unchecked only the instant between the
+   * read and the call.
+   */
+  function moved(handle: bigint, usn: bigint | null | undefined): boolean {
+    return usn != null && readUsn(handle) !== usn
   }
 
   function attributes(path: string): ReturnType<CloudFiles['attributes']> {
@@ -324,17 +389,21 @@ export function connectCloudFiles(root: string): CloudFiles {
       return true
     },
 
-    convert(path, identity, inSync) {
+    convert(path, identity, inSync, usn) {
       const id = identityBytes(identity)
       // CF_CONVERT_FLAG_MARK_IN_SYNC 1
       const code = withHandle(path, false, (handle) =>
-        cf.CfConvertToPlaceholder(handle, ptr(id), id.length, inSync ? 1 : 0, null, null),
+        moved(handle, usn)
+          ? 'moved'
+          : cf.CfConvertToPlaceholder(handle, ptr(id), id.length, inSync ? 1 : 0, null, null),
       )
       if (code === null) throw new Error('The file is in use')
+      if (code === 'moved') return false
       check('CfConvertToPlaceholder', code)
+      return true
     },
 
-    update(path, placeholder, dehydrate = false, verify = false) {
+    update(path, placeholder, dehydrate = false, verify = false, usn) {
       const identity = identityBytes(placeholder.identity)
       const metadata = Buffer.alloc(48)
       writeMetadata(metadata, 0, placeholder)
@@ -344,19 +413,22 @@ export function connectCloudFiles(root: string): CloudFiles {
       // that program reading the old bytes at the new size. A file with none
       // on disk is held too, since a program can fetch them before the update.
       const code = withHandle(path, dehydrate, (handle) =>
-        cf.CfUpdatePlaceholder(
-          handle,
-          dehydrate ? ptr(metadata) : null,
-          ptr(identity),
-          identity.length,
-          null,
-          0,
-          flags,
-          null,
-          null,
-        ),
+        moved(handle, usn)
+          ? 'moved'
+          : cf.CfUpdatePlaceholder(
+              handle,
+              dehydrate ? ptr(metadata) : null,
+              ptr(identity),
+              identity.length,
+              null,
+              0,
+              flags,
+              null,
+              null,
+            ),
       )
-      if (code === null || (verify && code >>> 0 === NOT_IN_SYNC)) return false
+      if (code === null || code === 'moved') return false
+      if (verify && code >>> 0 === NOT_IN_SYNC) return false
       check('CfUpdatePlaceholder', code)
       return true
     },
@@ -405,6 +477,22 @@ export function connectCloudFiles(root: string): CloudFiles {
         logger.error('cloudFiles', 'fail_transfer_rejected', { code: (code >>> 0).toString(16) })
       }
     },
+
+    usn: (path) =>
+      withHandle(path, false, (handle) => {
+        const usn = Buffer.alloc(8)
+        const ok = kernel.DeviceIoControl(
+          handle,
+          WRITE_USN_CLOSE_RECORD,
+          null,
+          0,
+          ptr(usn),
+          usn.length,
+          ptr(Buffer.alloc(4)),
+          null,
+        )
+        return ok ? usn.readBigInt64LE(0) : null
+      }),
 
     placeholder(path) {
       // CF_PLACEHOLDER_BASIC_INFO, with room for the longest identity.
