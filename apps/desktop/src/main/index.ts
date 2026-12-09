@@ -389,8 +389,11 @@ if (squirrel) {
       // container, so that path is what the daemon has to be told to serve.
       const config = desktopConfig()
       // Ahead of the daemon and Finder steps, so a release whose startup fails
-      // in one of them can still update itself to one that does not.
-      startUpdates(config, (state) => broadcast('update', state))
+      // in one of them can still update itself to one that does not. On
+      // Windows only a copy Squirrel installed has the Update.exe that updates.
+      if (process.platform !== 'win32' || installed) {
+        startUpdates(config, (state) => broadcast('update', state))
+      }
       const { shellSocket, handoffDir } = platform.shellPaths(config)
       spawn = {
         runtime: daemonRuntime(config),

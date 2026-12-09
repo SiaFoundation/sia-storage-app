@@ -11,11 +11,11 @@
  * Squirrel swap the bundle, and relaunches. Quitting any other way installs
  * the staged update too, without the relaunch.
  *
- * Checks go on while an update waits for its restart, so a release published
- * in the meantime replaces it and one restart lands on the newest. Restart
- * keeps offering the staged version until the newer one is staged in its
- * place, and a Restart clicked during that download installs the staged one.
- * Squirrel stages each download in a directory of its own and points its
+ * On macOS checks go on while an update waits for its restart, so a release
+ * published in the meantime replaces it and one restart lands on the newest.
+ * Restart keeps offering the staged version until the newer one is staged in
+ * its place, and a Restart clicked during that download installs the staged
+ * one. Squirrel stages each download in a directory of its own and points its
  * install request (`ShipItState.plist` in its caches directory) at the new
  * bundle only once that bundle has passed its signature check, and ShipIt
  * reads the request after the app exits, so it installs whichever bundle was
@@ -25,6 +25,18 @@
  * 204 for no update or JSON naming a zip, and GitHub serves nothing of that
  * shape, so the choice is made here and its answer served to Squirrel from
  * 127.0.0.1.
+ *
+ * On Windows the autoUpdater is Squirrel.Windows, which runs the install's
+ * `Update.exe`. It reads a release list from its feed and unpacks the package
+ * the list names into a new `app-<version>` folder beside the running one, and
+ * that is the staged update. Restart quits, and `Update.exe` starts the new
+ * version once this process has exited. The release is chosen here as on
+ * macOS, and the local feed serves its list (`windowsFeedAnswer`). Squirrel
+ * also compares the list's version with the installed one, so packaging writes
+ * versions it orders correctly (`squirrelVersion` in `build/win32.ts`). Checks
+ * stop while an update waits for its restart: Electron refuses to start the
+ * `Update.exe` that Restart needs while another one is downloading, and quits
+ * anyway, so the app would close and not come back.
  *
  * After the relaunch the previous build's daemon may still be running, and
  * startup replaces it (`Daemon.reconcile`).
@@ -43,7 +55,7 @@ import type { AddressInfo } from 'node:net'
 import type { DesktopConfig } from './config'
 import { log } from './log'
 import { buildVariant } from './paths'
-import { type AvailableUpdate, type FeedRelease, pickUpdate } from './updateFeed'
+import { type AvailableUpdate, type FeedRelease, pickUpdate, windowsFeedAnswer } from './updateFeed'
 import { parseVersion } from './versions'
 import { beginQuit, cancelQuit, destroyAllWindows } from './windows'
 
@@ -67,7 +79,7 @@ const MAX_PAGES = 3
 const CHECK_TIMEOUT_MS = 60_000
 /**
  * From Restart to the quit Squirrel asks for. Destroying the windows and
- * writing Squirrel's one request file take well under a second, so an install
+ * handing the install to Squirrel take well under a second, so an install
  * still waiting after this has stalled. Without the bound a stall leaves
  * Restart doing nothing until the app is quit by hand.
  */
@@ -88,9 +100,9 @@ let staged: string | null = null
 /** A check or download in flight. While an update is staged it runs out of sight. */
 let work: Extract<UpdateState, { status: 'checking' | 'downloading' }> | null = null
 /**
- * Every Squirrel check starts by deleting all its update directories unless
- * its updater object holds a staged update, and that object stops holding one
- * when a later download fails. A check after such a failure deletes the staged
+ * On macOS, every Squirrel check starts by deleting all its update
+ * directories unless its updater object holds a staged update, and that
+ * object stops holding one when a later download fails. A check after such a failure deletes the staged
  * bundle while the install request still names it, and Restart then fails to
  * install and relaunches the old version. So a failed download of a newer
  * release clears this, and checking stops until a restart installs the staged
@@ -99,6 +111,8 @@ let work: Extract<UpdateState, { status: 'checking' | 'downloading' }> | null = 
 let stagedSurvivesCheck = true
 /** The release the local feed offers Squirrel, until its download is staged. */
 let offered: AvailableUpdate | null = null
+/** On Windows, the offered release's list, fetched before Squirrel is asked. */
+let offeredList: string | null = null
 let feedServer: Server | null = null
 let installing = false
 let installTimer: ReturnType<typeof setTimeout> | undefined
@@ -142,9 +156,10 @@ export function startUpdates(config: DesktopConfig, onChange: (state: UpdateStat
     // the same quit, so there is nothing to announce.
     if (!installing) announce(version)
   })
-  // Squirrel's answer when the zip server says it already has the zip. Only a
-  // download that failed is repeated here, and Squirrel forgets the zip's
-  // ETag when one fails, so this is not expected.
+  // Squirrel.Mac's answer when the zip server says it already has the zip.
+  // Only a download that failed is repeated here, and Squirrel forgets the
+  // zip's ETag when one fails, so this is not expected. Squirrel.Windows
+  // answers it when the list names no version newer than the installed one.
   autoUpdater.on('update-not-available', () => {
     work = null
     show()
@@ -193,7 +208,7 @@ export function updateState(): UpdateState {
  */
 export async function checkForUpdates(manual: boolean): Promise<void> {
   if (!settings || installing || work) return
-  if (staged && !stagedSurvivesCheck) return
+  if (staged && (!stagedSurvivesCheck || process.platform === 'win32')) return
   const current = staged ?? app.getVersion()
   work = { status: 'checking' }
   show()
@@ -289,7 +304,9 @@ function abandonInstall(): void {
   cancelQuit()
   void report(
     `${appName} could not install the update`,
-    'Try again later. If the app is not in the Applications folder, move it there first.',
+    process.platform === 'darwin'
+      ? 'Try again later. If the app is not in the Applications folder, move it there first.'
+      : 'Try again later.',
   )
 }
 
@@ -346,14 +363,31 @@ function feedUrl(): string {
 /**
  * Points Squirrel at a server answering with `update`, starting the server
  * the first time. The server and its URL stay up for the life of the app
- * because Electron builds a new Squirrel updater object on every `setFeedURL`,
- * and a new one deletes every update directory at its first check, the staged
- * update's included. Only the updater that staged an update keeps it.
+ * because on macOS Electron builds a new Squirrel updater object on every
+ * `setFeedURL`, and a new one deletes every update directory at its first
+ * check, the staged update's included. Only the updater that staged an update keeps it.
  */
 async function offer(update: AvailableUpdate): Promise<void> {
+  if (process.platform === 'win32') {
+    // Bounded as the check is, since a stalled list would hold `work` forever.
+    const response = await net.fetch(update.url, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) })
+    if (!response.ok) throw new Error(`${update.url} answered ${response.status}`)
+    offeredList = await response.text()
+  }
   offered = update
   if (feedServer) return
-  const server = createServer((_request, response) => {
+  const server = createServer((request, response) => {
+    if (process.platform === 'win32') {
+      const answer = windowsFeedAnswer(
+        request.url ?? '/',
+        offered && offeredList ? { releases: offeredList, files: offered.files } : null,
+      )
+      if (answer.status === 200) response.writeHead(200, { 'Content-Type': 'text/plain' })
+      else if (answer.status === 302) response.writeHead(302, { Location: answer.location })
+      else response.writeHead(404)
+      response.end(answer.status === 200 ? answer.body : undefined)
+      return
+    }
     if (!offered) {
       response.writeHead(204)
       response.end()

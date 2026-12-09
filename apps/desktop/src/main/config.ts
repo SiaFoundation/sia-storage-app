@@ -57,7 +57,7 @@ export type DesktopConfig = {
    */
   updates?: {
     channel: UpdateChannel
-    /** The update zip's file name with `{version}` standing in for the version. */
+    /** The update zip's file name, or on Windows the release list's, with `{version}` standing in for the version. */
     asset: string
   }
 }

@@ -146,9 +146,9 @@ builds the beta app, the stable tag builds the shipping one and the beta app aga
 on macOS and on Windows. Each macOS build attaches a notarized disk image and an
 update zip to its release, and each Windows build a Squirrel.Windows Setup.exe with
 the package and release list Squirrel's updater reads. Installed beta and shipping
-Mac apps update themselves from those zips, the beta from every desktop release and
-the shipping app from stable ones (`src/main/updates.ts` in `apps/desktop`). The
-Windows app does not update itself yet. Releases in this repository are immutable
+apps update themselves from those files, the beta from every desktop release and
+the shipping app from stable ones (`src/main/updates.ts` in `apps/desktop`).
+Releases in this repository are immutable
 once published, so `scripts/publish-releases.ts` creates a desktop or CLI release as
 a draft, starts its build workflow from the tag, and the workflow publishes the
 draft once the files are attached. The same script runs locally with a Developer ID

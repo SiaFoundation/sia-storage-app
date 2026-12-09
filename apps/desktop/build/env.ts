@@ -163,8 +163,8 @@ const IDENTITY_FIELDS = [
   'appName',
 ] as const
 
-/** What a Windows build takes from a context: its identity, and none of the Apple signing settings. */
-export type WindowsIdentity = Pick<BuildEnv, (typeof IDENTITY_FIELDS)[number]>
+/** What a Windows build takes from a context: its identity and update channel, and none of the Apple signing settings. */
+export type WindowsIdentity = Pick<BuildEnv, (typeof IDENTITY_FIELDS)[number] | 'updateChannel'>
 
 /**
  * The identity a Windows build is named and registered under, from the
@@ -185,7 +185,7 @@ export function windowsIdentity(
     keys.map(([, key]) => key),
     example,
   )
-  const out = {} as WindowsIdentity
+  const out = { updateChannel: updateChannelOf(values) } as WindowsIdentity
   for (const [field, key] of keys) out[field] = values[key]!.trim()
   return out
 }

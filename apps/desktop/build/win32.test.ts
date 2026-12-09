@@ -8,6 +8,7 @@ import {
   makeInstaller,
   peMachine,
   squirrelPackageName,
+  squirrelVersion,
   windowsAppIcon,
   windowsAppUserModelId,
   windowsConfig,
@@ -37,6 +38,7 @@ describe('the Windows build identity', () => {
       domainId: 'sia-beta',
       domainDisplay: 'Sia Storage Beta',
       appName: 'Sia Storage Beta',
+      updateChannel: 'beta',
     })
   })
 
@@ -97,7 +99,13 @@ describe('the Windows app folder', () => {
       daemonRuntime: 'Sia Storage Beta Sync.exe',
       provider: 'provider.js',
       appUserModelId: 'com.squirrel.SiaStorageBetaApp.SiaStorageBeta',
+      updates: { channel: 'beta', asset: 'Sia-Storage-Beta-{version}-x64-RELEASES' },
     })
+  })
+
+  it('writes no update settings for a context with no update channel', () => {
+    const config = windowsConfig(windowsIdentity('dev', {}), '1.2.0+41.abc.1234')
+    expect(config).not.toHaveProperty('updates')
   })
 })
 
@@ -127,10 +135,19 @@ describe('the Windows installer', () => {
     )
   })
 
-  it('names the package with the prerelease NuGet accepts', () => {
+  it('names the package with the version Squirrel orders', () => {
     expect(windowsReleaseFiles('Sia Storage Beta', '1.2.0-rc.3').nupkg).toBe(
-      'SiaStorageBetaApp-1.2.0-rc3-full.nupkg',
+      'SiaStorageBetaApp-1.2.0-rc0003-full.nupkg',
     )
+  })
+
+  it('pads prerelease numbers so Squirrel puts rc.10 after rc.9, and leaves a stable version as it is', () => {
+    expect(squirrelVersion('1.2.0-rc.9')).toBe('1.2.0-rc0009')
+    expect(squirrelVersion('1.2.0-rc.10')).toBe('1.2.0-rc0010')
+    expect(squirrelVersion('1.2.0-rc.10') > squirrelVersion('1.2.0-rc.9')).toBe(true)
+    expect(squirrelVersion('1.2.0')).toBe('1.2.0')
+    expect(squirrelVersion('1.2.0+41')).toBe('1.2.0')
+    expect(() => squirrelVersion('1.2.0-rc.10000')).toThrow(/past 9999/)
   })
 })
 

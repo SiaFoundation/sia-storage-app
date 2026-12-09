@@ -32,7 +32,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { convertVersion, createWindowsInstaller } from 'electron-winstaller'
+import { createWindowsInstaller } from 'electron-winstaller'
 import { APP_VERSION, buildDaemon, daemonBuildId, daemonRuntimeName } from './darwin'
 import { type WindowsIdentity, windowsIdentity } from './env'
 import { azureSigner, type Signer, signFolder } from './windowsSign'
@@ -76,16 +76,33 @@ export function windowsAppUserModelId(appName: string): string {
  * The files a release attaches for one Windows app. Setup.exe and the release
  * list carry the app's name and version as the macOS files do, so the beta
  * and the shipping app attached to one stable release keep apart. The package
- * keeps the name Squirrel gives it, `<package>-<version>-full.nupkg` with the
- * version NuGet allows, because the release list names it.
+ * keeps the name Squirrel gives it, `<package>-<version>-full.nupkg` with
+ * `squirrelVersion`, because the release list names it.
  */
 export function windowsReleaseFiles(appName: string, version: string) {
   const base = `${appName.replace(/\s+/g, '-')}-${version}-${WINDOWS_ARCH}`
   return {
     setup: `${base}-setup.exe`,
     releases: `${base}-RELEASES`,
-    nupkg: `${squirrelPackageName(appName)}-${convertVersion(version)}-full.nupkg`,
+    nupkg: `${squirrelPackageName(appName)}-${squirrelVersion(version)}-full.nupkg`,
   }
+}
+
+/**
+ * The version Squirrel's package carries. NuGet allows no dots in a
+ * prerelease, and Squirrel orders prereleases as NuGet's SemVer 1.0 does, by
+ * comparing them as text, so `rc10` would sort below `rc9` and an install of
+ * rc.9 would refuse rc.10 as older. Each number in the prerelease is padded to
+ * four digits instead, so `1.2.0-rc.3` is `1.2.0-rc0003`.
+ */
+export function squirrelVersion(version: string): string {
+  const [main, ...prerelease] = version.split('+')[0]!.split('-')
+  if (prerelease.length === 0) return main!
+  const parts = prerelease.join('-').split('.')
+  for (const part of parts) {
+    if (/^\d{5,}$/.test(part)) throw new Error(`${version} has a prerelease number past 9999`)
+  }
+  return `${main}-${parts.map((part) => (/^\d+$/.test(part) ? part.padStart(4, '0') : part)).join('')}`
 }
 
 /**
@@ -121,11 +138,11 @@ export function windowsFileVersion(version: string, build: string): string {
 }
 
 /**
- * The app's `config.json`, which `src/main/config.ts` reads. It names no
- * update channel: Electron's updater on Windows is Squirrel.Windows, which
- * takes a different feed from the macOS one `updates.ts` serves.
+ * The app's `config.json`, which `src/main/config.ts` reads. An app with an
+ * update channel reads its own release list from each release.
  */
 export function windowsConfig(identity: WindowsIdentity, daemonBuild: string) {
+  const { updateChannel, appName } = identity
   return {
     domainId: identity.domainId,
     displayName: identity.domainDisplay,
@@ -134,6 +151,14 @@ export function windowsConfig(identity: WindowsIdentity, daemonBuild: string) {
     daemonRuntime: windowsRuntimeName(identity.appName),
     provider: 'provider.js',
     appUserModelId: windowsAppUserModelId(identity.appName),
+    ...(updateChannel
+      ? {
+          updates: {
+            channel: updateChannel,
+            asset: windowsReleaseFiles(appName, '{version}').releases,
+          },
+        }
+      : {}),
   }
 }
 
@@ -306,7 +331,7 @@ export async function makeInstaller(
     description: identity.appName,
     authors: PUBLISHER,
     owners: PUBLISHER,
-    version: build.version,
+    version: squirrelVersion(build.version),
     setupExe: files.setup,
     setupIcon: join(root, 'assets', 'icons', icon),
     // Settings > Apps fetches the icon from a URL when the app is installed,
