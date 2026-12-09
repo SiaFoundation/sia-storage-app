@@ -29,7 +29,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    runs-on: tenki-macos-26-large
+    runs-on: luxor-macos-26-large
     timeout-minutes: 90
     steps:
       - if: github.event_name == 'pull_request'
@@ -125,7 +125,7 @@ jobs:
           if [ "$SMOKE" = failure ]; then
             summary="Launch smoke test failed: $(grep -v '^error: script' /tmp/sim-smoke.out 2>/dev/null | tail -n 1)"
           fi
-          description="${summary:-The run failed before the suite finished} on tenki-macos-26-large"
+          description="${summary:-The run failed before the suite finished} on luxor-macos-26-large"
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
             -f state="$STATE" -f context=sim/ios -f description="${description:0:139}" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
@@ -173,7 +173,7 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
-    runs-on: tenki-macos-26-large
+    runs-on: luxor-macos-26-large
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
