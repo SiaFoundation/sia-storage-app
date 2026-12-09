@@ -142,9 +142,11 @@ accepts only a bundle meeting the running one's code signing requirement, and
 that requirement names the bundle id and the team. That is why a stable tag
 builds the beta app as well as the shipping one: a beta install takes every
 desktop release, and could not take a shipping zip. dev and test builds name
-no `SIA_UPDATE_CHANNEL` by default, so they never check. The Windows app does
-not update itself yet: its packaging writes no update settings, since
-Squirrel.Windows takes another kind of feed than the one `updates.ts` serves.
+no `SIA_UPDATE_CHANNEL` by default, so they never check. On Windows the
+updater is Squirrel.Windows, which reads a release list in place of a zip,
+and only a copy Squirrel installed checks, since a copy run from a build
+folder has no `Update.exe`. Squirrel compares prerelease versions as text,
+so packaging pads their numbers (`squirrelVersion` in `build/win32.ts`).
 
 An update swaps the bundle under a daemon and an extension that may both
 outlive it, and the daemon refuses a handshake from an extension built for
