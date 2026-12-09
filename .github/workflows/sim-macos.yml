@@ -57,7 +57,7 @@ jobs:
       contents: read
       statuses: write
     # GitHub's macOS images run with SIP off, which lets a step with root
-    # write the privacy grants sim needs. Tenki's have SIP on, and their
+    # write the privacy grants sim needs. Luxor's have SIP on, and their
     # runner agent lacks Full Disk Access, so no grant can be written there.
     # xcode-27 is GitHub's hosted image with Xcode 27, listed in
     # actions/runner-images. Its macos-26 image has no Xcode 27.
