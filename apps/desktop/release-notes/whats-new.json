@@ -1,5 +1,31 @@
 [
   {
+    "version": "0.0.3",
+    "released": null,
+    "items": [
+      {
+        "text": "Sia Storage now installs without administrator access on Windows, adds your library folder in File Explorer, and keeps itself up to date.",
+        "platforms": ["windows"]
+      },
+      {
+        "text": "Signing in and saving files are more reliable when your Mac starts without internet or reconnects later.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "The Finder folder now recovers on its own if the app restarts, with fewer interruptions during long syncs.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "Repeated edits now upload more smoothly, sending fewer unnecessary versions while keeping your latest changes current.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "File moves, renames, shared links, and version history now keep the right file version more reliably across your devices.",
+        "platforms": ["macos"]
+      }
+    ]
+  },
+  {
     "version": "0.0.2",
     "released": "2026-11-20",
     "items": [
