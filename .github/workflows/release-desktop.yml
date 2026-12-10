@@ -166,8 +166,10 @@ jobs:
       - name: Refuse an unsigned release
         if: ${{ env.SIGNS != 'true' && inputs.tag != '' }}
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          echo "::error::The ${{ matrix.context }} Windows app for ${{ inputs.tag }} would be unsigned, since the AZURE_* secrets do not reach this workflow."
+          echo "::error::The ${{ matrix.context }} Windows app for $TAG would be unsigned, since the AZURE_* secrets do not reach this workflow."
           exit 1
 
       - name: Note an unsigned build
