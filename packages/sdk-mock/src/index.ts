@@ -549,15 +549,22 @@ export class MockSdk implements SdkAdapter {
     })
   }
 
-  /** `omit` drops encoded fields, to publish metadata the way an older client wrote it. */
+  /**
+   * `omit` drops encoded fields, to publish metadata the way an older client
+   * wrote it. `at` is the event's time, the clock's by default. Two events in
+   * one millisecond are ordered by their random object ids, so a test that
+   * syncs between injections and must not lose one to the cursor gives each
+   * a later `at`.
+   */
   injectObject(object: {
     id?: string
     metadata: FileMetadata
     data?: Uint8Array
     omit?: (keyof FileMetadata)[]
+    at?: Date
   }): StoredObject {
     const objectId = object.id ?? generateObjectId()
-    const now = new Date()
+    const now = object.at ?? new Date()
     const metadata = object.metadata
     const data = object.data ?? new Uint8Array(metadata.size)
     let encoded = encodeFileMetadata(metadata)

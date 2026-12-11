@@ -13,6 +13,7 @@
     "start": "env -u ELECTRON_RUN_AS_NODE electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.build.json",
     "lint": "oxlint . && oxfmt --check .",
+    "test:random": "bun run native/windows/provider/testing/longRun.ts",
     "test": "bun test --path-ignore-patterns='**/updates.test.ts' --path-ignore-patterns='**/windows.test.ts' --path-ignore-patterns='**/standardChrome.test.ts' --path-ignore-patterns='**/platform/win32.test.ts' --path-ignore-patterns='**/signedInFolder.test.ts' && bun test ./src/main/updates.test.ts && bun test ./src/main/windows.test.ts && bun test ./src/main/platform/standardChrome.test.ts && bun test ./src/main/platform/win32.test.ts && bun test ./src/main/signedInFolder.test.ts"
   },
   "dependencies": {
@@ -27,6 +28,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@siastorage/sdk-mock": "workspace:*",
     "@siastorage/sim": "workspace:*",
     "@tailwindcss/vite": "4.3.3",
     "@types/bun": "1.4.3",

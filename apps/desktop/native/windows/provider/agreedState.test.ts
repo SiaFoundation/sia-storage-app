@@ -155,4 +155,27 @@ describe('the rows the folder keeps between runs', () => {
 
     expect(agreed.all()).toEqual([])
   })
+
+  it('keeps the root, the position, a batch sent and a file being sent beside the rows, and drops them with the rows', () => {
+    const sent = { batch: { files: [], folders: [{ from: 'A', to: null, at: 5000 }] }, rows: [] }
+    const savedPut = { ref: '7', born: '1', path: 'Docs/a.txt', at: 5000, size: 12, version: 'v2' }
+    agreed.setRootRef('42')
+    agreed.savePosition({ journal: '1', usn: '100' })
+    agreed.setSent(sent)
+    agreed.setSavedPut(savedPut)
+    agreed.close()
+    agreed = openAgreedState(path())
+
+    expect([agreed.rootRef(), agreed.position(), agreed.sent(), agreed.savedPut()]).toEqual([
+      '42',
+      { journal: '1', usn: '100' },
+      sent,
+      savedPut,
+    ])
+    agreed.setSent(null)
+    expect(agreed.sent()).toBeNull()
+
+    agreed.clear()
+    expect([agreed.rootRef(), agreed.position(), agreed.savedPut()]).toEqual(['', null, null])
+  })
 })
