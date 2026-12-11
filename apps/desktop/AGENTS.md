@@ -74,7 +74,9 @@ program in `native/windows/provider`, run under the daemon's runtime. It
 reaches Windows through Bun's FFI and a C shim Bun compiles when it connects,
 so it has no native build step. It calls `app.provider` on the daemon's provider
 socket, holds the daemon's mount link open, and logs to `provider.log` in the
-data directory through `@siastorage/logger`.
+data directory through `@siastorage/logger`. It keeps where each item was when
+the folder and the library last agreed in `provider/<mount id>.db` in the same
+directory. Sign-out deletes it with the rest.
 
 `folder.ts` decides everything, against the `CloudFiles` interface, and its
 tests run with Windows stood in for, on a file system that ignores case as
