@@ -347,7 +347,9 @@ export async function buildWindows(
   // time it starts, and a runtime that cannot leaves the app with no folder
   // and nothing else wrong. The one that ships does it here. That covers
   // this machine's architecture only, and not ARM Windows, where the same
-  // x64 runtime runs emulated and the compiler in Bun 1.3.14 fails.
+  // x64 runtime runs emulated and the compiler in Bun 1.3.14 fails. The
+  // release workflow installs the app on an ARM runner for that
+  // (`windowsInstallCheck.ts`).
   await $`${runtime} ${join(resources, 'provider.js')} check`
 
   return { appDir, executable, version }

@@ -113,7 +113,10 @@ Apple settings to sign with. With the five `AZURE_*` variables set,
 Vault, as SiaFoundation/desktop does, and without the vault or certificate
 named it is unsigned. Squirrel signs the launcher, its `Update.exe` and
 Setup.exe while it packs, through a stand-in signtool.exe
-(`build/squirrelSigntool.ts`).
+(`build/squirrelSigntool.ts`). Before anything is attached, the release
+workflow installs each Windows app from its Setup.exe on an x64 and an ARM
+runner, starts it with no account and uninstalls it
+(`build/windowsInstallCheck.ts`).
 
 The installer is Squirrel.Windows. Setup.exe installs per user under
 `%LOCALAPPDATA%\<package>`, each version in its own `app-<version>` folder
