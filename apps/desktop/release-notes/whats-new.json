@@ -22,6 +22,10 @@
       {
         "text": "File moves, renames, shared links, and version history now keep the right file version more reliably across your devices.",
         "platforms": ["macos"]
+      },
+      {
+        "text": "The Sia Storage logo now keeps its colours in the light theme.",
+        "platforms": ["macos", "windows"]
       }
     ]
   },
