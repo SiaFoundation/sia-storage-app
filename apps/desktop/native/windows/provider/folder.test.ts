@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import {
@@ -20,19 +21,11 @@ import { join } from 'node:path'
 import type { ProviderItem } from '@siastorage/core/types'
 import { Callback, type CloudEvent, type CloudFiles } from './cloudFiles'
 import { createFolder, prune, signature } from './folder'
+import { openAgreedState, type Row, type AgreedState } from './agreedState'
 
 /*
- * The folder's logic against a real directory, with Windows stood in for.
- * `fakeCloud` keeps what Cloud Files keeps for a file, by file number, so a
- * rename keeps a placeholder and a file written in its place is a plain one,
- * as on Windows. A placeholder has its full size and its own time from the
- * start, and fetching its bytes changes neither, also as on Windows. A
- * file's USN moves as NTFS moves it: for a change to its placeholder or a
- * pin, for a program's first write since the file's last close record, and
- * for that program's close. A program's later writes through the same open
- * file move it only once a close record was written in between, as taking
- * the USN does. An update or convert given a USN other than the file's is
- * not made. `daemon` answers `app.provider` and records each call.
+ * The folder's logic against a real directory, with Windows stood in for by
+ * `fakeCloud`. `daemon` answers `app.provider` and records each call.
  */
 
 type Held = {
@@ -48,7 +41,7 @@ function fakeCloud() {
   const of = (path: string) =>
     existsSync(path) ? held.get(statSync(path, { bigint: true }).ino) : undefined
   const ino = (path: string) => statSync(path, { bigint: true }).ino
-  /** Each file's USN by file number, 0 until it changes. */
+  /** Each file's USN by reference number, 0 until it changes. */
   const usns = new Map<bigint, bigint>()
   /** Files a program wrote to since their last close record. */
   const unclosed = new Set<bigint>()
@@ -234,6 +227,8 @@ describe('the File Explorer folder', () => {
   /** Runs as the daemon answers a `list`, as a daemon replaced mid-rebuild does. */
   let whileListing: (() => void) | undefined
   let calls: unknown[][]
+  /** What the folder and the library agreed on, in a file that outlives each folder `start` makes. */
+  let agreed: AgreedState
   /** The bytes the daemon holds for a file, served to a read and replaced by a save. */
   let stored: Map<string, Buffer>
   let fails: Set<string>
@@ -253,6 +248,8 @@ describe('the File Explorer folder', () => {
   let hashed: { uploaded: boolean } | undefined
   /** Runs while the daemon is taking a save, before it answers. */
   let whileWriting: (() => void) | undefined
+  /** Runs while the daemon is taking a rename, before it answers. */
+  let whileRenaming: (() => void) | undefined
   /** The id the daemon gives the next file sent as new, where it is a new version of an item at that name. */
   let createdAs: string | undefined
   /** The content version of each file in the library's trash by id, with the files a folder took there. */
@@ -308,6 +305,7 @@ describe('the File Explorer folder', () => {
     if (method === 'fetchRange') await whileFetching?.()
     if (method === 'create') whileCreating?.()
     if (method === 'write') whileWriting?.()
+    if (method === 'rename') whileRenaming?.()
     const answer = (): unknown => {
       switch (method) {
         case 'list':
@@ -341,12 +339,15 @@ describe('the File Explorer folder', () => {
         }
         case 'rename': {
           const [id, parentId, name] = args as [string, string | null, string]
-          // The next list has it where it went.
-          library = library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
-          return item(mergedInto ?? id, name, {
+          // The next list has it where it went, as the file merged into where it merges.
+          const renamed = item(mergedInto ?? id, name, {
             parentId,
             ...(mergedVersion && { contentVersion: mergedVersion }),
           })
+          library = mergedInto
+            ? [...library.filter((i) => i.id !== id && i.id !== mergedInto), renamed]
+            : library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
+          return renamed
         }
         case 'fetchRange': {
           const [id, dest, offset, length] = args as [string, string, number, number]
@@ -383,7 +384,40 @@ describe('the File Explorer folder', () => {
           return undefined
       }
     }
-    return answer() as T
+    const answered = answer() as (ProviderItem & { stale?: true }) | undefined
+    // The next list has a file taken out of the trash as it came back.
+    if (answered && method === 'restore') {
+      library = [...library.filter((i) => i.id !== answered.id), answered]
+    }
+    // And what the daemon took: a new file or folder, and the version a save made.
+    if (answered && (method === 'write' || (method === 'create' && args[4] === undefined))) {
+      const { stale: _stale, ...taken } = answered
+      const was = library.find((i) => i.id === taken.id)
+      library = [
+        ...library.filter((i) => i.id !== taken.id),
+        was ? { ...was, contentVersion: taken.contentVersion, uploaded: taken.uploaded } : taken,
+      ]
+    }
+    return answered as T
+  }
+
+  /**
+   * Makes a folder over the folder on disk and the rows, as a provider that
+   * starts does, reading the rows from their file again. `over` is the root
+   * it is given.
+   */
+  function restart(over = root): ReturnType<typeof createFolder> {
+    agreed?.close()
+    agreed = openAgreedState(join(base, 'data', 'agreed.db'))
+    folder = createFolder({
+      root: over,
+      handoffDir,
+      cloud: windows.cloud,
+      daemon,
+      agreed,
+      renameHoldMs: holdMs,
+    })
+    return folder
   }
 
   /** The `renameHoldMs` the folder was last started with. */
@@ -393,13 +427,7 @@ describe('the File Explorer folder', () => {
   async function start(items: ProviderItem[] = [], hold = 5): Promise<void> {
     library = items
     holdMs = hold
-    folder = createFolder({
-      root,
-      handoffDir,
-      cloud: windows.cloud,
-      daemon,
-      renameHoldMs: hold,
-    })
+    restart()
     await folder.refresh()
     calls.length = 0
   }
@@ -450,7 +478,13 @@ describe('the File Explorer folder', () => {
   /** Writes to a file as `write` does, keeping its size and time, so that its signature does not change. */
   const writeKeepingSignature = keepingSignature(write)
 
-  const changesOf = (items: ProviderItem[], deletedIds: string[] = []) => ({
+  /** A page of the change feed, which the library's next list follows too. */
+  const changesOf = (items: ProviderItem[], deletedIds: string[] = []) => {
+    const changed = new Set([...items.map((i) => i.id), ...deletedIds])
+    library = [...library.filter((i) => !changed.has(i.id)), ...items]
+    return pageOf(items, deletedIds)
+  }
+  const pageOf = (items: ProviderItem[], deletedIds: string[] = []) => ({
     items,
     deletedIds,
     anchor: 'anchor-2',
@@ -568,14 +602,60 @@ describe('the File Explorer folder', () => {
     unchangedIsUploaded = false
     hashed = undefined
     whileWriting = undefined
+    whileRenaming = undefined
     createdAs = undefined
     inTrash = new Map()
     trashedAs = new Map()
   })
 
+  /**
+   * Why a test ends with something outstanding on purpose, which the row
+   * check after it skips. Set by `endsUnsettled`.
+   */
+  let unsettled: string | undefined
+  const endsUnsettled = (why: string) => void (unsettled = why)
+
+  /**
+   * What the rows promise once nothing is outstanding: each placed row's
+   * reference number is the file or folder at the row's path, and a file's
+   * version is the one the library lists for it. Answers each row that breaks it.
+   */
+  function rowsDisagree(): string[] {
+    const all = new Map(agreed.all().map((row) => [row.id, row]))
+    const pathOf = (row: Row, depth = 0): string | undefined => {
+      if (row.parentId === null) return row.name
+      const parent = all.get(row.parentId)
+      const dir = parent && depth < all.size ? pathOf(parent, depth + 1) : undefined
+      return dir === undefined ? undefined : join(dir, row.name)
+    }
+    const wrong: string[] = []
+    for (const row of all.values()) {
+      if (row.state !== 'placed') continue
+      const rel = pathOf(row)
+      const there = rel === undefined ? undefined : statSync(abs(rel), { throwIfNoEntry: false })
+      if (String(there?.ino ?? '') !== row.ref) {
+        wrong.push(
+          `${row.id} at ${rel} has ref ${row.ref}, the path holds ${there?.ino ?? 'nothing'}`,
+        )
+      }
+      const listed = library.find((i) => i.id === row.id)
+      if (!row.directory && listed?.contentVersion !== row.version) {
+        wrong.push(`${row.id} has version ${row.version}, the library ${listed?.contentVersion}`)
+      }
+    }
+    return wrong
+  }
+
   afterEach(async () => {
     // An examine a test left queued would otherwise run into the next test's calls.
     await folder?.examine('nothing here').catch(() => {})
+    if (agreed && !unsettled) {
+      await renamesSent().catch(() => {})
+      expect(rowsDisagree()).toEqual([])
+    }
+    unsettled = undefined
+    agreed?.close()
+    agreed = undefined as unknown as AgreedState
     rmSync(base, { recursive: true, force: true })
   })
 
@@ -777,7 +857,7 @@ describe('the File Explorer folder', () => {
         name: 'gives a callback from Windows its turn while it first reads a large folder',
         items: many(),
         act: async () => {
-          folder = createFolder({ root, handoffDir, cloud: windows.cloud, daemon })
+          restart()
           // A question that looks at no entry, so the wait is for the first read alone.
           expect(await folder.answer('dehydrate', [])).toEqual({})
         },
@@ -1366,7 +1446,7 @@ describe('the File Explorer folder', () => {
       await folder.changes(changesOf([item('a', '../../moved.txt')]))
 
       expect(readdirSync(root).sort()).toEqual(['a.txt', 'ok.txt'])
-      expect(readdirSync(base).sort()).toEqual(['Sia Storage', 'handoff'])
+      expect(readdirSync(base).sort()).toEqual(['Sia Storage', 'data', 'handoff'])
     })
 
     it('removes an item the library no longer shows, with a folder and what is in it', async () => {
@@ -1515,6 +1595,7 @@ describe('the File Explorer folder', () => {
       })
 
       it('stays, and the rest of the page is applied', () => {
+        endsUnsettled('the files the library dropped wait for a program to close them')
         expect(readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'docs'])
         expect(readdirSync(abs('docs'))).toEqual(['c.txt'])
         // Sent as new files, they would be back in the library.
@@ -1529,6 +1610,7 @@ describe('the File Explorer folder', () => {
       })
 
       it('is kept when the program saved to it before closing it', async () => {
+        endsUnsettled('the file the library dropped in the folder waits for a program to close it')
         write('a.txt', 'saved after the delete')
 
         await event(Callback.closed, 'a', 'a.txt')
@@ -1714,6 +1796,8 @@ describe('the File Explorer folder', () => {
       state?: Partial<Held>
       bytes?: string
       fetched?: true
+      /** Why the test ends with something outstanding, which the row check skips. */
+      unsettled?: string
     }>([
       {
         name: 'takes the version for a file whose own version has not uploaded',
@@ -1768,6 +1852,7 @@ describe('the File Explorer folder', () => {
       },
       {
         name: 'leaves a file whose version has not uploaded out of sync with its bytes while a program holds it open',
+        unsettled: 'the file waits for a program to close it before it takes the library version',
         uploaded: false,
         arrange: () => void windows.open.add(abs('a.txt')),
         takes: 'kept',
@@ -1775,6 +1860,7 @@ describe('the File Explorer folder', () => {
       },
       {
         name: 'leaves a file whose version has not uploaded out of sync with its bytes when Windows fails to give it the version',
+        unsettled: 'the file waits for a program to close it before it takes the library version',
         uploaded: false,
         arrange: () => {
           const update = windows.cloud.update
@@ -1789,6 +1875,7 @@ describe('the File Explorer folder', () => {
       },
       {
         name: 'keeps a save made as a file whose version has not uploaded is about to take the version',
+        unsettled: 'the save waits for the watch to examine the file',
         uploaded: false,
         arrange: () => saveDuringUpdate('saved just before'),
         takes: 'saved',
@@ -1797,6 +1884,7 @@ describe('the File Explorer folder', () => {
       },
       {
         name: 'keeps a save made while the file is given the new version',
+        unsettled: 'the save waits for the watch to examine the file',
         arrange: () => saveDuringUpdate('saved meanwhile'),
         takes: 'kept',
         bytes: 'saved meanwhile',
@@ -1810,6 +1898,7 @@ describe('the File Explorer folder', () => {
       },
       {
         name: 'keeps a file pinned when giving it the new version fails',
+        unsettled: 'the file waits for a program to close it before it takes the library version',
         arrange: () => {
           windows.cloud.pin(abs('a.txt'), true)
           failUpdate()
@@ -1828,7 +1917,9 @@ describe('the File Explorer folder', () => {
         state,
         bytes,
         fetched,
+        unsettled,
       }) => {
+        if (unsettled) endsUnsettled(unsettled)
         await start([item('a', 'a.txt', { uploaded: uploaded ?? true })])
         await read('a', 'a.txt', 'old!')
         const before = windows.of(abs('a.txt'))!.identity
@@ -1958,16 +2049,9 @@ describe('the File Explorer folder', () => {
         folder.changes(changesOf(items, deletedIds))
     const rebuild: Step = () => folder.refresh()
     /** The provider quits and starts again over the same folder and library. */
-    const restart: Step = () => {
+    const restarted: Step = () => {
       folder.detach()
-      folder = createFolder({
-        root,
-        handoffDir,
-        cloud: windows.cloud,
-        daemon,
-        renameHoldMs: holdMs,
-      })
-      return folder.refresh()
+      return restart().refresh()
     }
     const run = async (...steps: (Step | Step[])[]) => {
       for (const step of steps.flat()) await step()
@@ -2001,6 +2085,8 @@ describe('the File Explorer folder', () => {
       shows?: Record<string, string>
       /** The bytes the daemon holds at the end, by item id. */
       holds?: Record<string, string>
+      /** Why the case ends with something outstanding, which the row check skips. */
+      unsettled?: string
     }
 
     async function play({
@@ -2011,7 +2097,9 @@ describe('the File Explorer folder', () => {
       sends,
       shows,
       holds,
+      unsettled,
     }: Case) {
+      if (unsettled) endsUnsettled(unsettled)
       await start(items, hold)
       if (held) {
         const [id, rel] = held === true ? ['a', 'a.txt'] : held
@@ -2398,7 +2486,7 @@ describe('the File Explorer folder', () => {
         },
         ...[
           { how: 'a rebuild', steps: [rebuild] },
-          { how: 'a restart', steps: [restart] },
+          { how: 'a restart', steps: [restarted] },
         ].map(({ how, steps }) => ({
           name: `keeps the backup of a swap save and sends it as a new file when ${how} inside the hold finds its folder dropped`,
           ...inDocs,
@@ -2618,6 +2706,7 @@ describe('the File Explorer folder', () => {
       ])('$name', play)
 
       it('leaves another file alone that is at the backup path by the time a late rename callback is handled', async () => {
+        endsUnsettled('the folder is never told of the rename that moved b.txt')
         await start([item('a', 'a.txt'), item('b', 'b.txt')], hold)
         await read('a', 'a.txt', 'aaa!')
         await read('b', 'b.txt', 'bbb!')
@@ -2714,6 +2803,10 @@ describe('the File Explorer folder', () => {
         open: true,
       },
     ])('$name', async ({ name, steps, open }) => {
+      if (open)
+        endsUnsettled(
+          'the file waits for a program to close it before it takes the library version',
+        )
       await play({
         name,
         held: true,
@@ -2889,6 +2982,7 @@ describe('the File Explorer folder', () => {
         },
         {
           name: 'does not take another item moved to the old path of a renamed file for a save of it',
+          unsettled: "b's rename has no callback, so it is left to the next rebuild",
           items: [item('a', 'a.txt'), item('b', 'b.txt')],
           held: ['b', 'b.txt'],
           steps: [mv('a.txt', 'c.txt'), mv('b.txt', 'a.txt'), renamed('a', 'c.txt'), holdsEnd],
@@ -2897,6 +2991,7 @@ describe('the File Explorer folder', () => {
         },
         {
           name: 'leaves a renamed file alone when its new path is examined before its callback',
+          unsettled: "the rename's callback never comes, so it is left to the next rebuild",
           held: true,
           steps: [mv('a.txt', 'b.txt'), examine('b.txt')],
           sends: [],
@@ -2909,6 +3004,7 @@ describe('the File Explorer folder', () => {
         },
         {
           name: 'keeps the entry at the file when the daemon refuses a rename, so a save there is still sent',
+          unsettled: 'the daemon refused the rename, which the next start sends',
           held: true,
           steps: [
             () => fails.add('rename'),
@@ -2974,13 +3070,7 @@ describe('the File Explorer folder', () => {
             async () => {
               const linked = join(base, 'linked')
               symlinkSync(root, linked)
-              folder = createFolder({
-                root: linked,
-                handoffDir,
-                cloud: windows.cloud,
-                daemon,
-                renameHoldMs: 5,
-              })
+              restart(linked)
               await folder.refresh()
               calls.length = 0
             },
@@ -3324,6 +3414,7 @@ describe('the File Explorer folder', () => {
     })
 
     it('goes on to the next change when one fails before it is sent', async () => {
+      endsUnsettled('the save that could not be read is sent once the file next changes')
       await start([item('a', 'a.txt'), item('b', 'b.txt')])
       await read('a', 'a.txt', 'old!')
       await run(
@@ -3351,7 +3442,7 @@ describe('the File Explorer folder', () => {
     it('answers an expired page of changes without applying it', async () => {
       await start([item('a', 'a.txt')])
 
-      const page = await folder.changes({ ...changesOf([], ['a']), expired: true })
+      const page = await folder.changes({ ...pageOf([], ['a']), expired: true })
 
       expect(page.expired).toBe(true)
       expect(readdirSync(root)).toEqual(['a.txt'])
@@ -3367,6 +3458,154 @@ describe('the File Explorer folder', () => {
       } finally {
         listed.mockRestore()
       }
+    })
+
+    describe('the rows of what the folder and the library agreed on', () => {
+      /** Each row, as `id parent/name version state`. */
+      const kept = () =>
+        agreed
+          .all()
+          .map((r) => `${r.id} ${r.parentId ?? ''}/${r.name} ${r.version} ${r.state}`)
+          .sort()
+      const pendingRow: Step = () =>
+        agreed.write({
+          ...{ id: 'z', parentId: null, name: 'z.txt', directory: false, version: 'v1' },
+          ...{ ref: '', born: '', state: 'pending' },
+        })
+
+      it.each<{
+        name: string
+        items: ProviderItem[]
+        steps: (Step | Step[])[]
+        rows: string[]
+        unsettled?: string
+      }>([
+        {
+          name: 'drops the row of a file deleted here once the daemon takes the delete',
+          items: [item('b', 'b.txt')],
+          steps: [remove('b', 'b.txt'), holdsEnd],
+          rows: [],
+        },
+        {
+          name: 'keeps the row as it was for a rename the daemon did not take',
+          unsettled: 'the daemon refused the rename, which the next start sends',
+          items: [item('a', 'a.txt')],
+          steps: [() => fails.add('rename'), rename('a', 'a.txt', 'c.txt'), holdsEnd],
+          rows: ['a /a.txt v1 placed'],
+        },
+        {
+          name: 'drops the rows of a folder deleted here and of what was in it once the daemon takes the delete',
+          items: [
+            dir('dir:d', 'docs'),
+            item('a', 'a.txt', { parentId: 'dir:d' }),
+            item('b', 'b.txt'),
+          ],
+          steps: [rm('docs'), examine('docs')],
+          rows: ['b /b.txt v1 placed'],
+        },
+        {
+          name: 'drops the row of an item the library removed, and a pending row whose item is neither listed nor in the folder at the next rebuild',
+          items: [item('a', 'a.txt'), item('b', 'b.txt')],
+          steps: [page([], ['b']), pendingRow, rebuild],
+          rows: ['a /a.txt v1 placed'],
+        },
+        {
+          name: 'drops the rows written against another library once a reset replaced it',
+          items: [item('a', 'a.txt')],
+          steps: [
+            pendingRow,
+            () => {
+              library = [item('b', 'b.txt')]
+              listedFrom = 'reset-1'
+            },
+            rebuild,
+          ],
+          rows: ['b /b.txt v1 placed'],
+        },
+      ])('$name', async ({ items, steps, rows: expected, unsettled }) => {
+        if (unsettled) endsUnsettled(unsettled)
+        await start(items)
+        await run(...steps)
+        await settled()
+        expect(kept()).toEqual(expected)
+      })
+
+      it('marks a new item pending until its placeholder is made', async () => {
+        let during: string[] = []
+        const create = windows.cloud.create
+        spyOn(windows.cloud, 'create').mockImplementationOnce((...args) => {
+          during = kept()
+          return create(...args)
+        })
+
+        await start([item('a', 'a.txt')])
+
+        expect(during).toEqual(['a /a.txt v1 pending'])
+        expect(kept()).toEqual(['a /a.txt v1 placed'])
+      })
+
+      it.each<{ name: string; takesPlace: () => void; after: () => Promise<unknown> }>([
+        {
+          name: "keeps the reference number a row has where another item's placeholder is at the row's path as it is written",
+          takesPlace: () => renameSync(abs('b.txt'), abs('c.txt')),
+          after: () => event(Callback.renamed, 'b', 'c.txt'),
+        },
+        {
+          name: "keeps the reference number a row has where a file made since is at the row's path as it is written",
+          takesPlace: () => writeFileSync(abs('c.txt'), 'made here'),
+          after: () => folder.examine('c.txt'),
+        },
+      ])('$name', async ({ takesPlace, after }) => {
+        await start([item('a', 'a.txt'), item('b', 'b.txt')])
+        const ref = agreed.get('a')?.ref
+        // As the daemon takes the rename, the file is renamed on and another
+        // takes its place, whose callbacks come after the row is written.
+        whileRenaming = () => {
+          whileRenaming = undefined
+          renameSync(abs('c.txt'), abs('d.txt'))
+          takesPlace()
+        }
+        renameSync(abs('a.txt'), abs('c.txt'))
+        await event(Callback.renamed, 'a', 'c.txt')
+        await renamesSent()
+
+        expect(agreed.get('a')).toMatchObject({ name: 'c.txt', ref })
+        await event(Callback.renamed, 'a', 'd.txt')
+        await after()
+        await renamesSent()
+      })
+
+      it("takes the new file's reference number for the row of a file saved by replacement as the daemon takes its rename", async () => {
+        await start([item('a', 'a.txt')])
+        await read('a', 'a.txt', 'old!')
+        whileRenaming = () => {
+          whileRenaming = undefined
+          rmSync(abs('c.txt'))
+          writeFileSync(abs('c.txt'), 'swapped in')
+        }
+        renameSync(abs('a.txt'), abs('c.txt'))
+        await event(Callback.renamed, 'a', 'c.txt')
+        await renamesSent()
+        await event(Callback.deleted, 'a', 'c.txt', { identity: 'a\nv1' })
+        await renamesSent()
+
+        expect(agreed.get('a')).toMatchObject({
+          name: 'c.txt',
+          ref: String(statSync(abs('c.txt')).ino),
+        })
+        expect(stored.get('a')?.toString()).toBe('swapped in')
+      })
+
+      it('commits the rows a page of changes writes in one transaction', async () => {
+        await start([item('a', 'a.txt'), item('b', 'b.txt')])
+        const commits = spyOn(Database.prototype, 'transaction')
+
+        await folder.changes(changesOf([item('a', 'c.txt'), item('b', 'd.txt')]))
+
+        expect(commits).toHaveBeenCalledTimes(1)
+        commits.mockRestore()
+        expect(kept()).toEqual(['a /c.txt v1 placed', 'b /d.txt v1 placed'])
+      })
     })
   })
 
@@ -3409,7 +3648,7 @@ describe('the File Explorer folder', () => {
     })
 
     it('lists the files held whole, from the placeholders on disk before its first rebuild too', async () => {
-      const again = createFolder({ root, handoffDir, cloud: windows.cloud, daemon })
+      const again = createFolder({ root, handoffDir, cloud: windows.cloud, daemon, agreed })
 
       expect(((await folder.answer('list', [])) as string[]).sort()).toEqual(['held', 'kept'])
       expect(((await again.answer('list', [])) as string[]).sort()).toEqual(['held', 'kept'])
@@ -3418,6 +3657,7 @@ describe('the File Explorer folder', () => {
     })
 
     it('leaves out of a list a file still holding the version another device replaced', async () => {
+      endsUnsettled('the file waits for a program to close it before it takes the library version')
       windows.open.add(abs('held.txt'))
       await folder.changes(changesOf([item('held', 'held.txt', { contentVersion: 'v2' })]))
 
@@ -3447,6 +3687,10 @@ describe('the File Explorer folder', () => {
   })
 
   describe('removing the folder on sign-out', () => {
+    beforeEach(() =>
+      endsUnsettled('sign-out takes the folder down, and the rows go with the data folder'),
+    )
+
     it('keeps the backup a swap save left inside its hold', async () => {
       await start([item('a', 'a.txt')], 200)
       await read('a', 'a.txt', 'old!')
@@ -3700,13 +3944,7 @@ describe('the File Explorer folder', () => {
       createdAs = 'a'
 
       library = [item('a', 'a.txt')]
-      folder = createFolder({
-        root,
-        handoffDir,
-        cloud: windows.cloud,
-        daemon,
-        renameHoldMs: 5,
-      })
+      restart()
       await folder.refresh()
       // The backup is sent in the scan or in a step after it, by which of the
       // two files the folder lists first.
@@ -3818,6 +4056,7 @@ describe('the File Explorer folder', () => {
         },
       },
     ])('$name', async ({ items, at, early, arrange, put, act, check }) => {
+      endsUnsettled('the provider leaves a folder replaced by a link to outside as it is')
       let outside = ''
       const link = () => {
         outside = linkOutside(at)

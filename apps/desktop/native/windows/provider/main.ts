@@ -7,13 +7,14 @@
  * three things to the folder's logic (`folder.ts`): the daemon, over its
  * provider socket and the mount link held open on it, the callbacks Windows
  * makes (`cloudFiles.ts`), and a watch on the folder for what Windows has no
- * callback for. It prints `ready` once the folder is served, and ends when
- * its standard input closes, which is how the app stops it and what happens
- * when the app dies. `remove` takes the folder down at sign-out, as
- * `teardown.ts` says, prints `removing` as it goes, and exits 2 while that
- * is not finished. `check` compiles `shim.c` and exits, which is how the
- * build finds out that the runtime it ships can compile it on the build
- * machine.
+ * callback for. It also opens the agreed-state file (`agreedState.ts`),
+ * which the folder's logic keeps between runs. It prints `ready` once the
+ * folder is served, and ends when its standard input closes, which is how
+ * the app stops it and what happens when the app dies. `remove` takes the
+ * folder down at sign-out, as `teardown.ts` says, prints `removing` as it
+ * goes, and exits 2 while that is not finished. `check` compiles `shim.c`
+ * and exits, which is how the build finds out that the runtime it ships can
+ * compile it on the build machine.
  *
  * usage: bun main.ts serve <folder> <mount id> <display name> <icon>
  *        bun main.ts remove <folder> <mount id>
@@ -33,6 +34,7 @@ import { type HeldMountLink, holdMountLink } from '@siastorage/node-adapters/mou
 import { getDataDir } from '@siastorage/node-adapters/paths'
 import { compileShim, connectCloudFiles, takeWaiting } from './cloudFiles'
 import { createFolder, prune } from './folder'
+import { openAgreedState } from './agreedState'
 import { registerSyncRoot, syncRootRegistered, unregisterSyncRoot } from './syncRoot'
 import { type SyncRoot, teardown } from './teardown'
 
@@ -71,6 +73,7 @@ async function serve(root: string, mountId: string, name: string, icon: string):
     process.stdout.write('taken\n')
     process.exit(1)
   }
+  const agreed = openAgreedState(join(getDataDir(), 'provider', `${mountId}.db`))
   mkdirSync(root, { recursive: true })
   mkdirSync(handoffDir, { recursive: true })
   registerSyncRoot(root, mountId, name, icon)
@@ -82,12 +85,13 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       { args },
       method === 'fetchRange' ? FETCH_TIMEOUT_MS : CALL_TIMEOUT_MS,
     ) as Promise<T>
-  const folder = createFolder({ root, handoffDir, cloud, daemon })
+  const folder = createFolder({ root, handoffDir, cloud, daemon, agreed })
 
   // Windows gives a process no signal it can catch, and a provider left
   // connected to the sync root keeps the app's next one from connecting.
   process.stdin.on('close', () => {
     cloud.disconnect()
+    agreed.close()
     process.exit(0)
   })
   process.stdin.resume()

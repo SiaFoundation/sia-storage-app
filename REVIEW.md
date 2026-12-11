@@ -37,7 +37,10 @@ are never Important.
 ## Always check
 
 - Facade boundary: app or service code calling `ops.*` or the SDK instead of
-  `app.*`; SQL outside `packages/core/src/db/`.
+  `app.*`; SQL outside `packages/core/src/db/`. The one exception is the
+  Windows File Explorer provider's own state file, a separate database whose
+  queries all live in `apps/desktop/native/windows/provider/agreedState.ts`.
+  SQL anywhere else in the provider is still a finding.
 - A behaviour defect with no test that would catch it: ask for the regression
   test in the same thread, and where a test passed with the bug in place, say
   why it passed.

@@ -12,20 +12,26 @@
  * freed in Explorer. And the daemon asks over its mount link for files to be
  * dehydrated, handed back or listed.
  *
- * Nothing is kept between runs. A placeholder's identity holds the item id,
- * the content version its bytes belong to and, while the file is out of
- * sync, what tells its bytes from a save, and Windows marks a file not
- * in sync when it is written to, so `refresh` rebuilds everything from the
- * folder and the daemon's list. A rebuild cannot tell which side renamed or
- * deleted an item, so the library's name and place win, and a file deleted
- * here comes back. That undoes a rename or a delete made while the provider
- * or the daemon was not running, one whose call to the daemon failed, and one
- * whose callback Windows dropped with its queue full. A file put back from the
- * Recycle Bin while the provider was not running is removed again, and stays
- * in the library's trash. A save or a new file is sent whenever it was made.
- * A file's identity also names the library that had its bytes, which count
- * as the daemon's only there. A library that replaced it, as any reset does,
- * never had them, so to it they are a save, which the folder sends.
+ * A placeholder's identity holds the item id, the content version its bytes
+ * belong to and, while the file is out of sync, what tells its bytes from a
+ * save, and Windows marks a file not in sync when it is written to, so
+ * `refresh` rebuilds everything from the folder and the daemon's list. A
+ * rebuild cannot tell which side renamed or deleted an item, so the library's
+ * name and place win, and a file deleted here comes back. That undoes a
+ * rename or a delete made while the provider or the daemon was not running,
+ * one whose call to the daemon failed, and one whose callback Windows dropped
+ * with its queue full. A file put back from the Recycle Bin while the
+ * provider was not running is removed again, and stays in the library's
+ * trash. A save or a new file is sent whenever it was made. A file's identity
+ * also names the library that had its bytes, which count as the daemon's only
+ * there. A library that replaced it, as any reset does, never had them, so to
+ * it they are a save, which the folder sends.
+ *
+ * The provider also keeps rows of where each item was when the folder and
+ * the library last agreed, with its NTFS reference number (`agreedState.ts`),
+ * written once an item is placed or moved from the library and once the
+ * daemon accepts a change made here. A rebuild does not read them, and
+ * decides as above.
  *
  * An item is left out of the folder when Windows cannot hold its name, when
  * its name holds a path separator, or when another item or a file made here
@@ -81,6 +87,7 @@ import { anchorLibrary } from '@siastorage/core/app/providerAnchor'
 import { logger } from '@siastorage/logger'
 import type { MountRequestFrame } from '@siastorage/node-adapters/mountLink'
 import { Callback, type CloudEvent, type CloudFiles, type Placeholder } from './cloudFiles'
+import type { Row, AgreedState } from './agreedState'
 
 /** Bytes asked of the daemon per call. Each transfer restarts the system's 60 second fetch timeout. */
 const FETCH_CHUNK = 4 * 1024 * 1024
@@ -133,6 +140,7 @@ export type FolderOptions = {
   cloud: CloudFiles
   /** Calls a method of the daemon's `app.provider`. */
   daemon<T = unknown>(method: string, ...args: unknown[]): Promise<T>
+  agreed: AgreedState
   /** How long a file's rename or delete waits before the daemon is told. Shortened by tests. */
   renameHoldMs?: number
 }
@@ -196,12 +204,26 @@ function placeholder(
 
 /**
  * What tells one state of a file's bytes from another without reading them.
- * A program that saves by replacing the file leaves a new file number, even
+ * A program that saves by replacing the file leaves a new reference number, even
  * where it keeps the size and the time.
  */
 export function signature(path: string): string {
   const stat = statSync(path, { bigint: true })
   return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+}
+
+/**
+ * The NTFS reference number of the file or folder at `path` and its creation
+ * time in 100 ns ticks, as decimal strings, '' where they cannot be read.
+ * Node reports the reference number on Windows as the inode number.
+ */
+function refAndBorn(path: string): { ref: string; born: string } {
+  try {
+    const stat = statSync(path, { bigint: true })
+    return { ref: stat.ino.toString(), born: (stat.birthtimeNs / 100n).toString() }
+  } catch {
+    return { ref: '', born: '' }
+  }
 }
 
 /**
@@ -237,6 +259,9 @@ function within(realRoot: string, path: string): boolean {
 
 /** An item's path is still taken, by another item or by a file made here, which a later change to the folder can free. */
 class Occupied extends Error {}
+
+/** Where an item is in the folder or the library, by the id of the folder holding it. */
+type Place = { parentId: string | null; name: string }
 
 /** How many items are handled between turns given to Explorer's reads and the daemon's questions. */
 const TURN_EVERY = 200
@@ -332,6 +357,7 @@ export function createFolder({
   handoffDir,
   cloud,
   daemon,
+  agreed,
   renameHoldMs = RENAME_HOLD_MS,
 }: FolderOptions) {
   /**
@@ -460,6 +486,50 @@ export function createFolder({
     return parent && !parent.dropped ? join(parent.rel, item.name) : null
   }
 
+  /**
+   * Records that the folder and the library agree on `entry`, holding
+   * `entry.version`, at `place` or, without one, where its row has it. Called
+   * only once both sides have it so, or as `pending` before the placeholder
+   * of a new item is made, so a crash in between leaves a row that no rebuild
+   * takes for a delete made here. It reads the reference number and creation
+   * time at the entry's path as it writes, since a save by replacement leaves
+   * a new file there. Where the path holds nothing, or another item's
+   * placeholder, as when the file was renamed after the step that called this
+   * found it, a row that has them keeps the ones it had, and the next start
+   * compares the file by those. A file sent as new can still hold the
+   * placeholder of the item it was, and its new row takes its numbers.
+   *
+   * With `renamed`, written once the daemon took a rename, a plain file at the
+   * path leaves the row's numbers too. The file can have been renamed on and
+   * another made at its name during the call, and a rename keeps a file's
+   * numbers. A save by replacement in that time writes its own when its
+   * callback is handled.
+   */
+  function agree(
+    entry: Entry,
+    place?: Place,
+    state: Row['state'] = 'placed',
+    renamed = false,
+  ): void {
+    const row = agreed.get(entry.id)
+    const at = place ?? row
+    if (!at) return
+    const path = abs(entry.rel)
+    const read = refAndBorn(path)
+    const held = cloud.placeholder(path)
+    const other =
+      (held === null ? renamed : parseIdentity(held.identity).id !== entry.id) && row?.ref
+    agreed.write({
+      id: entry.id,
+      parentId: at.parentId,
+      name: at.name,
+      directory: entry.directory,
+      version: entry.directory ? '' : entry.version,
+      ...(read.ref && !other ? read : { ref: row?.ref ?? '', born: row?.born ?? '' }),
+      state,
+    })
+  }
+
   /** The id of the folder holding `rel`, sending the daemon a folder it has not heard of. */
   async function parentId(rel: string): Promise<string | null> {
     const parent = dirname(rel)
@@ -480,10 +550,12 @@ export function createFolder({
       'dir',
     )
     byId.delete(entry.id)
+    agreed.drop(entry.id)
     entry.id = item.id
     entry.dropped = undefined
     byId.set(item.id, entry)
     cloud.update(abs(entry.rel), placeholder(item))
+    agree(entry, item)
     logger.info('folder', 'added', { id: item.id })
   }
 
@@ -563,8 +635,12 @@ export function createFolder({
       }
     }
     byId.delete(there.id)
+    agreed.drop(there.id)
     there.id = item.id
     byId.set(item.id, there)
+    // A folder Windows would not rename keeps the case of the name it had,
+    // which the library's then reads as a change to apply again.
+    agree(there, { parentId: item.parentId, name: basename(there.rel) })
   }
 
   /**
@@ -606,13 +682,6 @@ export function createFolder({
       if (!inside(dirname(abs(rel)))) {
         throw new Error('The library put a file behind a link to outside the folder')
       }
-      if (!cloud.create(abs(rel), placeholder(item))) {
-        const there = byRel.get(key(rel))
-        if (item.kind === 'dir' && there?.directory && there.dropped) return adopt(there, item, rel)
-        // An item that has yet to leave the path, or a file made here that
-        // has not been sent yet or is not one that is sent.
-        throw new Occupied('Something is still at the path of a new item')
-      }
       const made = {
         id: item.id,
         rel,
@@ -620,10 +689,19 @@ export function createFolder({
         version: item.contentVersion,
         sent: '',
       }
+      agree(made, item, 'pending')
+      if (!cloud.create(abs(rel), placeholder(item))) {
+        const there = byRel.get(key(rel))
+        if (item.kind === 'dir' && there?.directory && there.dropped) return adopt(there, item, rel)
+        // An item that has yet to leave the path, or a file made here that
+        // has not been sent yet or is not one that is sent.
+        throw new Occupied('Something is still at the path of a new item')
+      }
       // Before the stamp, which can throw: a placeholder with no entry would
       // read as a file made here, and never be served.
       index(made)
       made.sent = stamp(abs(rel), item)
+      agree(made, item)
       return
     }
     // The library has the item again.
@@ -666,6 +744,9 @@ export function createFolder({
       vacated = dirname(from)
     }
     if (!entry.directory) await match(entry, item)
+    // Not while a rename made here waits to be sent, or a move waits for a
+    // program to close the file, since the folder has another place then.
+    if (entry.rel === rel) agree(entry, item)
     return vacated
   }
 
@@ -841,6 +922,8 @@ export function createFolder({
     if (!updated) return
     entry.version = item.contentVersion
     entry.sent = stamp(path, item)
+    // A save the daemon answered as stale comes here with no `apply` after it.
+    agree(entry)
     if (before.hydrated) changed()
     if (before.pinned) cloud.hydrate(path)
   }
@@ -901,6 +984,7 @@ export function createFolder({
     entry.newer = undefined
     entry.sent = sent
     await mark(entry, item, sent, usn)
+    agree(entry)
     logger.info('folder', 'saved', { id: entry.id })
   }
 
@@ -1027,6 +1111,7 @@ export function createFolder({
     // Indexed before anything else can fail, or the item would stay in the
     // library with no entry, and the next change would bring the file back.
     index(entry)
+    agree(entry, item)
     logger.info('folder', 'added', { id: item.id })
     // Deleted while the daemon was taking it.
     if (cloud.attributes(path) === null && !existsSync(path)) return trash(entry)
@@ -1039,8 +1124,10 @@ export function createFolder({
       // After what is queued. The daemon trashes with a folder every file it
       // still has in it, one moved out a moment ago among them.
       await drain(true)
+      const gone = withInside(entry)
       forget(entry)
       await daemon('trash', entry.id)
+      for (const inside of gone) agreed.drop(inside.id)
       return logger.info('folder', 'trashed', { id: entry.id })
     }
     forget(entry)
@@ -1163,6 +1250,7 @@ export function createFolder({
         const entry: Entry = { id, rel, directory: false, version, sent }
         if (held.inSync) entry.sent = signature(path)
         index(entry)
+        agree(entry, restored)
         // The library puts it back where it was deleted from, and where it
         // was put back here is the user's choice.
         if (restored.parentId !== (await parentId(rel)) || restored.name !== basename(rel)) {
@@ -1334,7 +1422,7 @@ export function createFolder({
     // A marked backup a program moved back to a deleted file's path is that
     // item's file again. `load` skips a file naming no item, and the delete
     // below would then trash the item on every device.
-    for (const { entry } of deleted) unhold(entry.rel)
+    for (const { entry } of deleted) if (unhold(entry.rel)) agree(entry)
     // The library's names win in a rebuild, as for a rename that failed.
     queue = []
     await load()
@@ -1343,8 +1431,9 @@ export function createFolder({
     // which is a rename whose callback was lost.
     for (const { entry } of deleted) {
       if (byId.has(entry.id)) continue
-      await daemon('trash', entry.id).catch((e) =>
-        logger.error('folder', 'trash_failed', { id: entry.id, error: e }),
+      await daemon('trash', entry.id).then(
+        () => agreed.drop(entry.id),
+        (e) => logger.error('folder', 'trash_failed', { id: entry.id, error: e }),
       )
     }
     const items: ProviderItem[] = []
@@ -1369,8 +1458,17 @@ export function createFolder({
     const listed = new Set(items.map((item) => item.id))
     library = anchorLibrary(anchor)
     linked = true
-    await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
-    await applyKeeping(items)
+    agreed.adopt(library)
+    await agreed.batch(async () => {
+      // An item neither listed nor in the folder: one the library dropped
+      // while the provider was not running, or one whose placeholder was
+      // never made, as where `apply` found its path taken.
+      for (const row of agreed.all()) {
+        if (!listed.has(row.id) && !byId.has(row.id)) agreed.drop(row.id)
+      }
+      await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
+      await applyKeeping(items)
+    })
     await scan()
     return anchor
   }
@@ -1412,6 +1510,7 @@ export function createFolder({
       }
       byId.delete(inside.id)
       unplace(inside)
+      agreed.drop(inside.id)
     }
     // After the pass, since sending one makes its folder a library folder again.
     for (const rel of saved) await examine(rel)
@@ -1596,6 +1695,7 @@ export function createFolder({
     const item = await daemon<ProviderItem>('rename', entry.id, await parentId(to), basename(to))
     // The daemon merges a file renamed onto another's name into that file.
     if (item.id !== entry.id) {
+      agreed.drop(entry.id)
       // That file's own entry, where it had one here, is at no path now.
       const merged = byId.get(item.id)
       if (merged) unplace(merged)
@@ -1630,6 +1730,9 @@ export function createFolder({
       // served only where the two agree.
       entry.version = item.contentVersion
     }
+    // Where the library has it, which a later rename here, still to be sent,
+    // can have moved the file on from.
+    agree(entry, item, 'placed', true)
     logger.info('folder', 'renamed', { id: entry.id })
   }
 
@@ -1730,6 +1833,7 @@ export function createFolder({
     if (current && current !== entry) return
     if (change.to && !change.gone) return rename(entry, change.to)
     await daemon('trash', entry.id)
+    agreed.drop(entry.id)
     logger.info('folder', 'trashed', { id: entry.id })
   }
 
@@ -1982,8 +2086,10 @@ export function createFolder({
         for (const id of page.deletedIds) early.delete(id)
         const items = [...early.values()]
         early.clear()
-        await removeAll(page.deletedIds.flatMap((id) => byId.get(id) ?? []))
-        await applyKeeping(items, known)
+        await agreed.batch(async () => {
+          await removeAll(page.deletedIds.flatMap((id) => byId.get(id) ?? []))
+          await applyKeeping(items, known)
+        })
         return page
       }),
     /**
