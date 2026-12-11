@@ -83,3 +83,22 @@ describe('the library directory', () => {
     expect(daemonSocketPath()).not.toBe(beta)
   })
 })
+
+describe("the release workflow's install check", () => {
+  // It runs with no packages installed, so it keeps its own copy of this rule.
+  it('looks for each build context in the library directory the app uses', async () => {
+    const { dataDirFor } = (await import(
+      join(import.meta.dir, '../../build/windowsInstallCheck.ts')
+    )) as { dataDirFor: (home: string, bundleId: string) => string }
+    for (const name of [
+      'sia.storage.desktop',
+      'sia.storage.desktop.beta',
+      'sia.storage.desktop.dev',
+      'sia.storage.desktop.test',
+      '@siastorage/desktop',
+    ]) {
+      appName = name
+      expect(dataDirFor(homedir(), name)).toBe(dataDir())
+    }
+  })
+})
