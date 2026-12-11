@@ -217,15 +217,25 @@ function writeMetadata(into: Buffer, at: number, placeholder: Placeholder): void
   into.writeBigInt64LE(BigInt(placeholder.directory ? 0 : placeholder.size), at + 40)
 }
 
-/** Connects to the sync root registered at `root` and starts taking its callbacks. */
-export function connectCloudFiles(root: string): CloudFiles {
-  const shim = cc({
+/**
+ * Compiles `shim.c` with the C compiler inside the Bun running this, which
+ * links it against the system's own kernel32.dll and msvcrt.dll. A Bun whose
+ * compiler cannot read those fails here and the folder never starts, as Bun
+ * 1.3.14 does on ARM Windows, where it runs emulated.
+ */
+export function compileShim() {
+  return cc({
     source: join(import.meta.dir, 'shim.c'),
     symbols: {
       cf_poll: { args: ['ptr'], returns: 'int' },
       cf_table: { args: ['ptr'], returns: 'void' },
     },
   }).symbols
+}
+
+/** Connects to the sync root registered at `root` and starts taking its callbacks. */
+export function connectCloudFiles(root: string): CloudFiles {
+  const shim = compileShim()
   const cf = dlopen('cldapi.dll', {
     CfConnectSyncRoot: { args: ['ptr', 'ptr', 'ptr', 'u32', 'ptr'], returns: 'i32' },
     CfDisconnectSyncRoot: { args: ['i64'], returns: 'i32' },
