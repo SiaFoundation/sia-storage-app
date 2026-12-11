@@ -398,9 +398,23 @@ bun sim device expect phone --label Menu
 ### File Explorer on the PC
 
 - When: the desktop app's File Explorer folder on Windows, and the provider
-  process that serves it from the daemon.
-- Code: `app.provider`; files `apps/desktop/native/windows/provider/folder.ts`,
+  process that serves it from the daemon. What was done in the folder while
+  the app or its daemon was not running, or whose callback Windows dropped,
+  is found when the provider next rebuilds by comparing the folder with where
+  each item was when the folder and the library last agreed, and sent in one
+  batch, then the saves and new files, each with the time the volume's change
+  journal recorded for it. The later of it and another device's change to the
+  same file wins. Where the journal cannot say, each change counts as made
+  when the app started.
+- Code: `app.provider`; files
+  `apps/desktop/native/windows/provider/folder.ts`,
   `apps/desktop/native/windows/provider/cloudFiles.ts`,
+  `apps/desktop/native/windows/provider/agreedState.ts`, which keeps where each item
+  was when the folder and the library last agreed,
+  `apps/desktop/native/windows/provider/journal.ts`, which reads when each
+  change was made, `apps/desktop/native/windows/provider/stateDiff.ts`, which
+  compares the two, `apps/desktop/native/windows/provider/missedChanges.ts`,
+  which sends what the comparison found, `packages/core/src/db/operations/providerBatch.ts`,
   `apps/desktop/native/windows/provider/teardown.ts`, which takes the folder
   down at sign-out, `apps/desktop/src/main/platform/win32.ts`
 - Check: tables `files`, `mount_copies`, `fs`; `explorerState` and
@@ -424,14 +438,26 @@ bun sim device expect phone --label Menu
   `windows/large-file-read-writes-it-once`,
   `windows/sign-out-waits-on-an-open-file`,
   `windows/sign-out-removes-a-large-folder`,
-  `windows/signed-out-pc-has-no-folder`
+  `windows/signed-out-pc-has-no-folder`,
+  `windows/changes-while-closed-reach-peer`,
+  `windows/changes-while-closed-ordered-by-time`,
+  `windows/save-by-replacing-while-closed`,
+  `windows/save-by-replacing-then-rename-while-closed`,
+  `windows/folder-of-thousands-removed-reaches-trash`,
+  `windows/whole-folder-removed-while-closed-trashes-nothing`,
+  `windows/journal-gap-sends-as-made-now`,
+  `windows/save-while-closed-against-peer-save`; desktop `missedChanges.test.ts`
+
 - Windows: `bun sim up --cli laptop --windows win` runs the app in the VM with
   its folder. A scenario's `explorer*` calls are file operations made there,
   which reach the provider through Windows' Cloud Files. Only Windows devices
   run the provider's Cloud Files calls. Its decisions are unit tested on any
   platform beside `folder.ts`. `device show win` opens the folder in an
   Explorer window in the VM, and `device screenshot win shot.png` then
-  captures its status icons.
+  captures its status icons. `pc.stop()` and `pc.start()` quit the app and
+  open it again, `explorerRecycle` deletes a file or a folder to the Recycle
+  Bin, `clock()` reads the VM's clock, and `forgetJournalPosition()` has the
+  provider's next start find no usable position in the change journal.
 
 ### The desktop app's windows
 

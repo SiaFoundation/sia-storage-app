@@ -8,13 +8,14 @@
  * provider socket and the mount link held open on it, the callbacks Windows
  * makes (`cloudFiles.ts`), and a watch on the folder for what Windows has no
  * callback for. It also opens the agreed-state file (`agreedState.ts`),
- * which the folder's logic keeps between runs. It prints `ready` once the
- * folder is served, and ends when its standard input closes, which is how
- * the app stops it and what happens when the app dies. `remove` takes the
- * folder down at sign-out, as `teardown.ts` says, prints `removing` as it
- * goes, and exits 2 while that is not finished. `check` compiles `shim.c`
- * and exits, which is how the build finds out that the runtime it ships can
- * compile it on the build machine.
+ * which the folder's logic keeps between runs, and the volume's change
+ * journal (`journal.ts`). It prints `ready` once the folder is served, and
+ * ends when its standard input closes, which is how the app stops it and
+ * what happens when the app dies. `remove` takes the folder down at
+ * sign-out, as `teardown.ts` says, prints `removing` as it goes, and exits 2
+ * while that is not finished. `check` compiles `shim.c` and exits, which is
+ * how the build finds out that the runtime it ships can compile it on the
+ * build machine.
  *
  * usage: bun main.ts serve <folder> <mount id> <display name> <icon>
  *        bun main.ts remove <folder> <mount id>
@@ -34,6 +35,7 @@ import { type HeldMountLink, holdMountLink } from '@siastorage/node-adapters/mou
 import { getDataDir } from '@siastorage/node-adapters/paths'
 import { compileShim, connectCloudFiles, takeWaiting } from './cloudFiles'
 import { createFolder, prune } from './folder'
+import { currentPosition, openJournal } from './journal'
 import { openAgreedState } from './agreedState'
 import { registerSyncRoot, syncRootRegistered, unregisterSyncRoot } from './syncRoot'
 import { type SyncRoot, teardown } from './teardown'
@@ -46,6 +48,18 @@ const POLL_MS = 10
  */
 const QUIET_MS = 500
 const CHANGES_POLL_MS = 1000
+/**
+ * The longest wait between passes that fail in a row, as while the daemon
+ * refuses what was done in the folder while the app was closed, each try
+ * of which lists the library and walks the folder.
+ */
+const RETRY_MAX_MS = 60_000
+/**
+ * How often the change journal's position is saved while the folder is
+ * quiet. A change made in the folder since the last save is read back from
+ * the journal at the next start, so it keeps its time when the app is killed.
+ */
+const CHECKPOINT_MS = 30_000
 /** A save sends the whole file, which the daemon hashes before it answers. */
 const CALL_TIMEOUT_MS = 5 * 60_000
 /** A range not served within the system's 60 second fetch timeout is of no use. */
@@ -85,12 +99,14 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       { args },
       method === 'fetchRange' ? FETCH_TIMEOUT_MS : CALL_TIMEOUT_MS,
     ) as Promise<T>
-  const folder = createFolder({ root, handoffDir, cloud, daemon, agreed })
+  const journal = openJournal(root) ?? undefined
+  const folder = createFolder({ root, handoffDir, cloud, daemon, agreed, journal })
 
   // Windows gives a process no signal it can catch, and a provider left
   // connected to the sync root keeps the app's next one from connecting.
   process.stdin.on('close', () => {
     cloud.disconnect()
+    journal?.close()
     agreed.close()
     process.exit(0)
   })
@@ -110,12 +126,15 @@ async function serve(root: string, mountId: string, name: string, icon: string):
     failed('watch_failed')(e)
     process.exit(1)
   })
+  let checkpointAt = Date.now() + CHECKPOINT_MS
   setInterval(() => {
+    // Read before the callbacks waiting are taken. The folder saves the one
+    // read at the checkpoint before, as `checkpoint` says.
+    const position = Date.now() >= checkpointAt && journal ? currentPosition(journal) : null
     // Callbacks before paths: a rename's callback moves the entry, and the
     // old path examined first would read as the file having left the folder.
-    for (const event of takeWaiting(cloud)) {
-      folder.handle(event).catch(failed('callback_failed'))
-    }
+    const events = takeWaiting(cloud)
+    for (const event of events) folder.handle(event).catch(failed('callback_failed'))
     const now = Date.now()
     for (const [rel, at] of due) {
       if (at > now) continue
@@ -126,6 +145,12 @@ async function serve(root: string, mountId: string, name: string, icon: string):
         if ((e as NodeJS.ErrnoException).code !== 'EBUSY') failed('examine_failed')(e)
       })
     }
+    // With a callback taken or a path waiting to be examined, a change made
+    // before the position may not be sent yet, so the next poll tries again.
+    if (position && events.length === 0 && due.size === 0) {
+      checkpointAt = Date.now() + CHECKPOINT_MS
+      folder.checkpoint(position).catch(failed('checkpoint_failed'))
+    }
   }, POLL_MS)
   setInterval(() => folder.touchOpened().catch(failed('touch_failed')), CHANGES_POLL_MS)
 
@@ -133,11 +158,12 @@ async function serve(root: string, mountId: string, name: string, icon: string):
   logger.info('provider', 'serving', { root, mountId })
 
   // One pass per connection to the daemon, which restarts under the app. The
-  // rebuild that starts a pass sends a save or a new file whose call failed
-  // while the daemon was away. A rename or a delete that failed is not sent
-  // again, and the rebuild puts the library's side back.
+  // rebuild that starts a pass sends what was done in the folder whose call
+  // failed while the daemon was away, and what was done while the app was
+  // closed.
   let link: HeldMountLink | undefined
   let failing = false
+  let retryMs = CHANGES_POLL_MS
   for (;;) {
     try {
       link = await holdMountLink(socket, folder.answer)
@@ -158,6 +184,7 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       // what the rebuild left.
       await daemon('mountChanged')
       failing = false
+      retryMs = CHANGES_POLL_MS
       while (linked) {
         const from = anchor
         const page = await folder.changes(() =>
@@ -177,9 +204,10 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       // gets through its rebuild.
       if (!failing) failed('pass_failed')(e)
       failing = true
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
     }
     link?.close()
-    await Bun.sleep(CHANGES_POLL_MS)
+    await Bun.sleep(retryMs)
   }
 }
 

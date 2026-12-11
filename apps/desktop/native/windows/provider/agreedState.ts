@@ -27,7 +27,12 @@
  * for the whole run (`open`).
  *
  * Beside the rows the file holds settings (`Settings`): the id of the
- * library they were written against.
+ * library they were written against, the change journal position they are
+ * written up to with the paths it skipped, the paths that held the
+ * position back at the last start, which `folder.ts` saves, and the sync
+ * root's reference
+ * number, the batch sent to the daemon and not answered yet and the file
+ * whose bytes were being sent, which `missedChanges.ts` saves.
  *
  * The library keeps its own records of change, which `packages/core/AGENTS.md`
  * lists. This file is the only one kept on the folder's side.
@@ -35,7 +40,33 @@
 import { Database } from 'bun:sqlite'
 import { mkdirSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'
+import type { ProviderBatch } from '@siastorage/core/types'
 import { logger } from '@siastorage/logger'
+import type { JournalPosition } from './journal'
+
+/**
+ * A batch sent to the daemon and not answered yet, with where each row it
+ * changes ends up, by path from the top of the folder, or null for a delete,
+ * and the reference number and creation time of a file that took the place
+ * of the row's.
+ */
+export type SentBatch = {
+  batch: ProviderBatch
+  rows: { id: string; to: string | null; ref?: string; born?: string }[]
+}
+
+/**
+ * A file whose bytes are being sent: its reference number and creation time,
+ * and the path, time, size and content version sent.
+ */
+export type SavedPut = {
+  ref: string
+  born: string
+  path: string
+  at: number
+  size: number
+  version: string
+}
 
 export type Row = {
   id: string
@@ -63,6 +94,29 @@ export type Row = {
  */
 type Settings = {
   library: string
+  position: JournalPosition
+  skipped: string[]
+  waiting: string[]
+  root: string
+  sent: SentBatch
+  savedPut: SavedPut
+}
+
+/** A row's path from the top, with '/', or undefined where a folder above has no row or loops. */
+export function rowPaths(rows: Row[]): (row: Row) => string | undefined {
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const paths = new Map<string, string | undefined>()
+  const pathOf = (row: Row): string | undefined => {
+    if (row.parentId === null) return row.name
+    if (!paths.has(row.id)) {
+      paths.set(row.id, undefined)
+      const parent = byId.get(row.parentId)
+      const dir = parent && pathOf(parent)
+      paths.set(row.id, dir === undefined ? undefined : `${dir}/${row.name}`)
+    }
+    return paths.get(row.id)
+  }
+  return pathOf
 }
 
 export type AgreedState = {
@@ -73,11 +127,46 @@ export type AgreedState = {
    * cannot be read.
    */
   adopt(library: string): void
+  /** Drops every row and what is kept beside them, keeping the library they name. */
+  clear(): void
   get(id: string): Row | undefined
   all(): Row[]
   /** Writes a row, unless it already holds exactly that. */
   write(row: Row): void
   drop(id: string): void
+  /** The position saved by `savePosition`, or null where none was, or it was dropped with the rows. */
+  position(): JournalPosition | null
+  /**
+   * Saves `position`, after the rows a batch holds, since it says they are
+   * written, with the paths, with '/', whose changes it may not cover: those
+   * that could not be read then and the files whose put failed.
+   */
+  savePosition(position: JournalPosition, skipped: string[]): void
+  /**
+   * The paths saved with the position. The journal past the position does
+   * not list a change made under one of them before it was saved.
+   */
+  skipped(): string[]
+  /**
+   * The paths, with '/', that held the position back at the last start that
+   * finished, as `savePosition` takes them, [] where none was saved.
+   */
+  waiting(): string[]
+  setWaiting(paths: string[]): void
+  /**
+   * The sync root's reference number when the rows were written, '' where
+   * none was saved. A root made again is a folder these rows say nothing of.
+   */
+  rootRef(): string
+  setRootRef(ref: string): void
+  /** The batch sent and not answered yet, which the next start sends again before it reads the rows. */
+  sent(): SentBatch | null
+  /** Saves the batch about to be sent, or drops it once it is answered and its rows written. */
+  setSent(batch: SentBatch | null): void
+  /** The file whose bytes were being sent, which the next start settles against the library. */
+  savedPut(): SavedPut | null
+  /** Saves the file whose bytes are about to be sent, or drops it once its row is written. */
+  setSavedPut(put: SavedPut | null): void
   /**
    * Runs `act` with the writes it makes held, and commits them together when
    * it ends, in one transaction rather than one each. A `pending` row is
@@ -269,18 +358,20 @@ export function openAgreedState(
     a.state === b.state
   /**
    * Drops every row and every setting but the library, and names `library`
-   * as the one they are written against. Every other setting describes the
-   * rows, so one left behind would describe rows that are gone.
+   * as the one they are written against where given. Every other setting
+   * describes the rows, so one left behind would describe rows that are gone.
    */
-  const dropAll = (library: string) => {
+  const dropAll = (library?: string) => {
     unsaved.clear()
     attempt(() =>
       db.transaction(() => {
         db.run('DELETE FROM agreed')
         db.run("DELETE FROM meta WHERE key <> 'library'")
-        db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('library', ?)", [
-          JSON.stringify(library),
-        ])
+        if (library !== undefined) {
+          db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('library', ?)", [
+            JSON.stringify(library),
+          ])
+        }
       })(),
     )
     rows.clear()
@@ -304,6 +395,16 @@ export function openAgreedState(
       return null
     }
   }
+  /** Writes the setting `key`, or deletes it for null. */
+  const writeSetting = <K extends keyof Settings>(key: K, value: Settings[K] | null) =>
+    attempt(() =>
+      value === null
+        ? db.run('DELETE FROM meta WHERE key = ?', [key])
+        : db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [
+            key,
+            JSON.stringify(value),
+          ]),
+    )
 
   const self: AgreedState = {
     adopt(library) {
@@ -314,6 +415,25 @@ export function openAgreedState(
       // no longer lists still does.
       if (was !== undefined && was !== library) dropAll(library)
     },
+    clear: () => dropAll(),
+    position: () => readSetting('position') ?? null,
+    savePosition(position, skipped) {
+      commit()
+      writeSetting('position', position)
+      writeSetting('skipped', skipped)
+    },
+    skipped: () => readSetting('skipped') ?? [],
+    waiting: () => readSetting('waiting') ?? [],
+    setWaiting: (paths) => writeSetting('waiting', paths),
+    rootRef: () => readSetting('root') ?? '',
+    setRootRef: (ref) => writeSetting('root', ref),
+    sent: () => readSetting('sent') ?? null,
+    setSent(batch) {
+      commit()
+      writeSetting('sent', batch)
+    },
+    savedPut: () => readSetting('savedPut') ?? null,
+    setSavedPut: (put) => writeSetting('savedPut', put),
     get: (id) => rows.get(id),
     all: () => [...rows.values()],
     write(row) {
