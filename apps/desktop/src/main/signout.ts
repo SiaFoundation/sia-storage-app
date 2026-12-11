@@ -7,14 +7,15 @@
  * went wrong is diagnosed; a list of names would go stale on the next file.
  */
 
-import { dialog } from 'electron'
 import { readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { desktopConfig } from './config'
+import { showMessageBox } from './messageBox'
 import { dataDir } from './paths'
 import { copyTerms } from './platform'
 
 export async function confirmSignOut(): Promise<boolean> {
-  const { response } = await dialog.showMessageBox({
+  const { response } = await showMessageBox(desktopConfig().displayName, {
     type: 'warning',
     buttons: ['Cancel', 'Sign Out'],
     defaultId: 0,
@@ -26,7 +27,11 @@ export async function confirmSignOut(): Promise<boolean> {
 }
 
 export async function warnWipeBlocked(detail: string): Promise<void> {
-  await dialog.showMessageBox({ type: 'error', message: 'Could not sign out', detail })
+  await showMessageBox(desktopConfig().displayName, {
+    type: 'error',
+    message: 'Could not sign out',
+    detail,
+  })
 }
 
 export function wipeLibrary(): void {
