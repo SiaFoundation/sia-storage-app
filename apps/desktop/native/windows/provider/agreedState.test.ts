@@ -238,6 +238,56 @@ describe('the rows the folder keeps between runs', () => {
     expect(agreed.all()).toEqual([])
   })
 
+  it('keeps the rows, the position and a batch sent of a file whose table has no deletedAt column, and writes deleted rows to it', () => {
+    agreed.close()
+    rmSync(path())
+    const sent = { batch: { files: [], folders: [{ from: 'A', to: null, at: 5000 }] }, rows: [] }
+    const old = new Database(path(), { create: true })
+    old.run(`CREATE TABLE agreed (
+      id TEXT PRIMARY KEY, parentId TEXT, name TEXT NOT NULL, directory INTEGER NOT NULL,
+      version TEXT NOT NULL, ref TEXT NOT NULL, born TEXT NOT NULL, state TEXT NOT NULL)`)
+    old.run('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    const a = row('a')
+    old.run('INSERT INTO agreed VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+      a.id,
+      a.parentId,
+      a.name,
+      0,
+      a.version,
+      a.ref,
+      a.born,
+      a.state,
+    ])
+    old.run("INSERT INTO meta VALUES ('library', ?)", [JSON.stringify('library-1')])
+    old.run("INSERT INTO meta VALUES ('position', ?)", [
+      JSON.stringify({ journal: '1', usn: '100' }),
+    ])
+    old.run("INSERT INTO meta VALUES ('sent', ?)", [JSON.stringify(sent)])
+    old.close()
+
+    agreed = openAgreedState(path())
+    agreed.adopt('library-1')
+
+    expect([agreed.all(), agreed.position(), agreed.sent()]).toEqual([
+      [a],
+      { journal: '1', usn: '100' },
+      sent,
+    ])
+    agreed.markDeleted('a')
+    agreed.close()
+    agreed = openAgreedState(path())
+    expect(agreed.deleted(a.ref)?.id).toBe('a')
+  })
+
+  it('reads back a deleted row by its reference number', () => {
+    agreed.write(row('a', { state: 'deleted', deletedAt: 5000, ref: '9' }))
+    agreed.close()
+
+    agreed = openAgreedState(path())
+
+    expect(agreed.deleted('9')?.id).toBe('a')
+  })
+
   it('keeps the root, the position, a batch sent and a file being sent beside the rows, and drops them with the rows', () => {
     const sent = { batch: { files: [], folders: [{ from: 'A', to: null, at: 5000 }] }, rows: [] }
     const savedPut = { ref: '7', born: '1', path: 'Docs/a.txt', at: 5000, size: 12, version: 'v2' }

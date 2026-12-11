@@ -6,9 +6,11 @@ import type { ProviderItem } from '@siastorage/core/types'
 import {
   arrivals,
   checkMany,
+  hashOf,
   library,
   libraryState,
   type Op,
+  receive,
   type Scenario,
   world,
 } from './testing/randomPass'
@@ -221,7 +223,60 @@ describe('what the missed-changes pass gives where the journal leaves a choice',
     )
   })
 
-  it('10: keeps the history of a file saved by replacement with a backup on the backup, and takes the saved file as new', async () => {
+  it('takes a file saved by replacement before its delete was sent, or after it was put back, as a new file once put back, leaving the original in the trash', async () => {
+    for (const savedFirst of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), 'missed-known-'))
+      dirs.push(dir)
+      const lib = await library(dir)
+      const w = await world(lib, [{ rel: 'a.txt', text: 'A' }])
+      const save = { kind: 'swapSave', rel: 'a.txt', text: 'saved' } as const
+      if (savedFirst) w.apply({ ...save, at: T - 60_000 })
+      // Deleted to the Recycle Bin and sent at an earlier start.
+      w.apply({ kind: 'recycle', rel: 'a.txt', slot: 'R1', at: T })
+      await w.runPass()
+      w.apply({ kind: 'restore', slot: 'R1', rel: 'a.txt', at: T + 60_000 })
+      if (!savedFirst) w.apply({ ...save, at: T + 70_000 })
+      await w.runPass()
+
+      const state = await libraryState(lib)
+      const lines = state.map((s) => `${s.trashed ? 'trash ' : ''}${s.path} ${s.hash.slice(7, 13)}`)
+      expect({ savedFirst, lines: lines.sort() }).toEqual({
+        savedFirst,
+        lines: [`a.txt ${short('saved')}`, `trash a.txt ${short('A')}`],
+      })
+      expect(new Set(state.map((s) => s.stackId)).size).toBe(2)
+    }
+  })
+
+  it("moves another device's later version with a file put back from the Recycle Bin, moved into a folder and that folder renamed while closed, where the version was saved between the two moves", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'missed-known-'))
+    dirs.push(dir)
+    const lib = await library(dir)
+    const w = await world(lib, [{ rel: 'D' }, { rel: 'a.txt', text: 'A' }])
+    // Deleted to the Recycle Bin and sent at an earlier start.
+    w.apply({ kind: 'recycle', rel: 'a.txt', slot: 'R1', at: T })
+    await w.runPass()
+    w.apply({ kind: 'restore', slot: 'R1', rel: 'a.txt', at: T + 60_000 })
+    w.apply({ kind: 'move', from: 'a.txt', to: 'D/a.txt', at: T + 70_000 })
+    w.apply({ kind: 'move', from: 'D', to: 'E', at: T + 200_000 })
+    await receive(lib, [
+      { id: 'peer:1', name: 'a.txt', directory: '', hash: hashOf('peer'), updatedAt: T + 100_000 },
+    ])
+    await w.runPass()
+
+    const state = await lib.db.getAllAsync<{ line: string }>(
+      `SELECT coalesce(d.path || '/', '') || f.name || CASE f.current WHEN 1 THEN '' ELSE ' (past)' END
+         || ' ' || substr(f.hash, 8, 6) AS line
+       FROM files f LEFT JOIN directories d ON d.id = f.directoryId
+       WHERE f.kind = 'file' AND f.deletedAt IS NULL AND f.trashedAt IS NULL`,
+    )
+    expect(state.map((s) => s.line).sort()).toEqual([
+      `E/a.txt (past) ${short('A')}`,
+      `E/a.txt ${short('peer')}`,
+    ])
+  })
+
+  it('keeps the history of a file saved by replacement with a backup on the backup, and takes the saved file as new', async () => {
     const { lines } = await closed(
       [{ rel: 'a.txt', text: 'A' }],
       [
