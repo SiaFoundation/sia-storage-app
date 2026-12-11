@@ -143,6 +143,12 @@ describe('compare, before comparing', () => {
       sends: ['put p.txt at 50'],
     },
     {
+      name: 'reads a deleted row only for a put back, and compares none of it',
+      rows: (r) => [...r, row('x', '15', 'x.txt', null, { state: 'deleted' })],
+      journal: { '15': { gone: 40 } },
+      sends: [],
+    },
+    {
       name: 'gives a row with no reference number that of the placeholder at its path holding its id',
       rows: (r) => r.map((x) => (x.id === 'c' ? { ...x, ref: '' } : x)),
       items: change('13', { name: 'c2.txt', ref: '13' }),
@@ -516,6 +522,29 @@ describe('compare, one rule each', () => {
         'file b deleted at 120',
         'file c deleted at 120',
       ],
+    },
+    {
+      name: '8: puts a file back from the Recycle Bin by its deleted row',
+      rows: (r) => [...r, row('x', '15', 'x.txt', null, { state: 'deleted' })],
+      items: (i) => [...i, item('15', ROOT, 'x.txt')],
+      journal: { '15': { renamed: 130 } },
+      sends: ['file x to x.txt at 130'],
+    },
+    {
+      name: '8: puts a file back with its folder at the time the folder was put back, and a new file in it too',
+      rows: (r) => [
+        ...r,
+        row('dir:g', '16', 'gone', null, { state: 'deleted' }),
+        row('y', '17', 'y.txt', 'dir:g', { state: 'deleted' }),
+      ],
+      items: (i) => [
+        ...i,
+        item('16', ROOT, 'gone'),
+        item('17', '16', 'y.txt'),
+        item('18', '16', 'z.txt', { changed: true }),
+      ],
+      journal: { '16': { renamed: 300 }, '17': { renamed: 20 }, '18': { renamed: 25 } },
+      sends: ['file y to gone/y.txt at 300', 'put gone/z.txt at 300'],
     },
     {
       name: '9: sends nothing of its own for a new folder',

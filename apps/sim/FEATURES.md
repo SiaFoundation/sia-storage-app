@@ -446,7 +446,10 @@ bun sim device expect phone --label Menu
   `windows/folder-of-thousands-removed-reaches-trash`,
   `windows/whole-folder-removed-while-closed-trashes-nothing`,
   `windows/journal-gap-sends-as-made-now`,
-  `windows/save-while-closed-against-peer-save`; desktop `missedChanges.test.ts`
+  `windows/save-while-closed-against-peer-save`,
+  `windows/put-back-while-closed-stays`,
+  `windows/folder-put-back-while-closed-stays`,
+  `windows/put-back-while-running-stays`; desktop `missedChanges.test.ts`
 
 - Windows: `bun sim up --cli laptop --windows win` runs the app in the VM with
   its folder. A scenario's `explorer*` calls are file operations made there,
@@ -456,8 +459,9 @@ bun sim device expect phone --label Menu
   Explorer window in the VM, and `device screenshot win shot.png` then
   captures its status icons. `pc.stop()` and `pc.start()` quit the app and
   open it again, `explorerRecycle` deletes a file or a folder to the Recycle
-  Bin, `clock()` reads the VM's clock, and `forgetJournalPosition()` has the
-  provider's next start find no usable position in the change journal.
+  Bin, `explorerPutBack` restores one from it, `clock()` reads the VM's
+  clock, and `forgetJournalPosition()` has the provider's next start find no
+  usable position in the change journal.
 
 ### The desktop app's windows
 

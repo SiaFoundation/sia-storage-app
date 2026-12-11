@@ -170,9 +170,15 @@ function fakeCloud() {
       if (statSync(path).isDirectory()) yield* paths(path)
     }
   }
+  /** What the Recycle Bin does to what it takes: a plain file or folder, its placeholder gone. */
+  const strip = (path: string) => {
+    if (statSync(path).isDirectory()) for (const name of readdirSync(path)) strip(join(path, name))
+    held.delete(ino(path))
+  }
   return {
     cloud,
     of,
+    strip,
     open,
     hydrations,
     failed,
@@ -3365,6 +3371,21 @@ describe('the File Explorer folder', () => {
     })
 
     describe('a delete undone, or a file put back from the Recycle Bin', () => {
+      it('keeps an empty folder put back from the Recycle Bin after its delete was sent, where the daemon refuses it as a new folder until the next rebuild', async () => {
+        await start([dir('dir:d', 'docs')])
+        await run(recycle('dir:d', 'docs'), holdsEnd)
+        windows.strip(join(base, 'recycled'))
+        library = []
+        fails.add('create')
+        await run(putBack('docs')).catch(() => {})
+        fails.delete('create')
+
+        await folder.refresh()
+
+        expect(Object.keys(shown())).toEqual(['docs'])
+        expect(called('create')).toContainEqual([null, 'docs', 'dir'])
+      })
+
       it.each<Case>([
         {
           name: 'keeps a file with no bytes whose delete is undone before the daemon was told',
@@ -3634,10 +3655,10 @@ describe('the File Explorer folder', () => {
         unsettled?: string
       }>([
         {
-          name: 'drops the row of a file deleted here once the daemon takes the delete',
+          name: 'keeps the row of a file deleted here as deleted once the daemon takes the delete',
           items: [item('b', 'b.txt')],
           steps: [remove('b', 'b.txt'), holdsEnd],
-          rows: [],
+          rows: ['b /b.txt v1 deleted'],
         },
         {
           name: 'keeps the row as it was for a rename the daemon did not take',
@@ -3647,14 +3668,14 @@ describe('the File Explorer folder', () => {
           rows: ['a /a.txt v1 placed'],
         },
         {
-          name: 'drops the rows of a folder deleted here and of what was in it once the daemon takes the delete',
+          name: 'keeps the rows of a folder deleted here and of what was in it as deleted once the daemon takes the delete',
           items: [
             dir('dir:d', 'docs'),
             item('a', 'a.txt', { parentId: 'dir:d' }),
             item('b', 'b.txt'),
           ],
           steps: [rm('docs'), examine('docs')],
-          rows: ['b /b.txt v1 placed'],
+          rows: ['a dir:d/a.txt v1 deleted', 'b /b.txt v1 placed', 'dir:d /docs  deleted'],
         },
         {
           name: 'drops the row of an item the library removed, and a pending row whose item is neither listed nor in the folder at the next rebuild',
@@ -4109,6 +4130,144 @@ describe('the File Explorer folder', () => {
       expect(shown()).toEqual({ 'renamed-here.txt': 'a\nv1' })
     })
 
+    it('takes a file put back from the Recycle Bin after its delete was sent out of the trash, by its reference number', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'a', 'a.txt', { identity: 'a\nv1' })
+      await renamesSent()
+      expect(agreed.get('a')?.state).toBe('deleted')
+
+      renameSync(join(base, 'recycled'), abs('a.txt'))
+      await folder.examine('a.txt')
+
+      expect(called('restore')).toEqual([['a', 'v1']])
+      expect(windows.of(abs('a.txt'))?.identity).toStartWith('a\n')
+    })
+
+    it('takes a file deleted while it ran and put back while it was not running out of the trash, at the time it was put back', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'a', 'a.txt', { identity: 'a\nv1' })
+      await renamesSent()
+      library = []
+      renameSync(join(base, 'recycled'), abs('a.txt'))
+      noted('a.txt', R.newName, T + 10)
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a to a.txt at ${T + 10}`)
+      expect(shown()).toEqual({ 'a.txt': expect.stringMatching(/^a\n/) })
+    })
+
+    it('brings back the file the library has at its old name and sends the renamed file as new, where a file put back from the Recycle Bin while closed is renamed as the start reads the library', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'a', 'a.txt', { identity: 'a\nv1' })
+      await renamesSent()
+      library = []
+      renameSync(join(base, 'recycled'), abs('a.txt'))
+      noted('a.txt', R.newName, T)
+      whileListing = () => {
+        if (!existsSync(abs('a.txt')) || windows.of(abs('a.txt'))) return
+        renameSync(abs('a.txt'), abs('b.txt'))
+        noted('b.txt', R.newName, T + 1)
+      }
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(shown()).toEqual({ 'a.txt': 'a\nv1', 'b.txt': expect.stringMatching(/^new-b\.txt\n/) })
+      expect(stored.get('new-b.txt')?.toString()).toBe('old!')
+    })
+
+    it('sends the delete of a file put back from the Recycle Bin and deleted again while it was not running, where it stopped after the daemon restored the file to a folder made again and before the rename', async () => {
+      await start([
+        dir('dir:d', 'docs'),
+        item('a', 'a.txt', { parentId: 'dir:d' }),
+        item('c', 'c.txt'),
+      ])
+      await folder.checkpoint(position())
+      await read('a', 'docs/a.txt', 'old!')
+      renameSync(abs('docs/a.txt'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'a', 'docs/a.txt', { identity: 'a\nv1' })
+      rmSync(abs('docs'), { recursive: true })
+      await event(Callback.deleted, 'dir:d', 'docs', { identity: 'dir:d\ndir:d' })
+      await renamesSent()
+      library = library.filter((i) => i.id === 'c')
+      renameSync(join(base, 'recycled'), abs('b.txt'))
+      noted('b.txt', R.newName, T + 10)
+      // Restored to docs, made again, and stopped before the rename.
+      fails.add('rename')
+      await folder.examine('b.txt').catch(() => {})
+      fails.delete('rename')
+      expect(called('restore')).toHaveLength(1)
+      noted('b.txt', R.delete, T + 20)
+      rmSync(abs('b.txt'))
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a deleted at ${T + 20}`)
+      expect(Object.keys(shown())).toEqual(['c.txt'])
+    })
+
+    it('takes a file put back unchanged while it was not running out of the trash as the item, not as a new file', async () => {
+      const version = versionOf('old!')
+      await start([item('a', 'a.txt', { contentVersion: version })])
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'a', 'a.txt', { identity: `a\n${version}` })
+      await renamesSent()
+      library = []
+      renameSync(join(base, 'recycled'), abs('a.txt'))
+      noted('a.txt', R.newName, T + 10)
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`a to a.txt at ${T + 10}`)
+      expect(called('create')).toEqual([])
+      expect(shown()).toEqual({ 'a.txt': expect.stringMatching(/^a\n/) })
+    })
+
+    it('keeps a file sent to the Recycle Bin and put back unchanged, both while it was not running', async () => {
+      const version = versionOf('old!')
+      await start([item('a', 'a.txt', { contentVersion: version })])
+      await read('a', 'a.txt', 'old!')
+      await folder.checkpoint(position())
+      await folder.checkpoint(position())
+      folder.detach()
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      windows.strip(join(base, 'recycled'))
+      renameSync(join(base, 'recycled'), abs('a.txt'))
+      noted('a.txt', R.newName, T + 10)
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(called('trash')).toEqual([])
+      expect(told().filter((line) => line.includes('deleted'))).toEqual([])
+      expect(shown()).toEqual({ 'a.txt': expect.stringMatching(/^a\n/) })
+    })
+
     it('sends no delete for what is in a folder it cannot read, and keeps its rows', async () => {
       await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
       fs.chmodSync(abs('docs'), 0o000)
@@ -4123,7 +4282,35 @@ describe('the File Explorer folder', () => {
       expect(agreed.get('a')?.state).toBe('placed')
     })
 
-    it('leaves the held deletes of files in a folder that is gone to the rebuild, which sends them with the folder’s delete', async () => {
+    it('takes a folder deleted while it ran and put back while it was not running out of the trash, with its file as the same file', async () => {
+      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+      await read('a', 'docs/a.txt', 'old!')
+      renameSync(abs('docs'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      windows.strip(join(base, 'recycled'))
+      await event(Callback.deleted, 'dir:d', 'docs', { identity: 'dir:d\ndir:d' })
+      await renamesSent()
+      library = []
+      renameSync(join(base, 'recycled'), abs('docs'))
+      noted('docs', R.newName, T + 10)
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a to docs/a.txt at ${T + 10}`)
+      // Only the put of the missed-changes pass, which names the version it holds,
+      // whose bytes have no write since and take the time the start began.
+      expect(told().filter((call) => call.startsWith('create file'))).toEqual([
+        'create file dir:docs/a.txt at start',
+      ])
+      expect(called('create').find(([, , kind]) => kind === 'file')?.[4]).toEqual({
+        at: expect.any(Number),
+        base: 'v1',
+      })
+      expect(shown()).toMatchObject({ 'docs/a.txt': expect.stringMatching(/^a\n/) })
+    })
+
+    it("leaves the held deletes of files in a folder that is gone to the rebuild, which sends them with the folder's delete", async () => {
       await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
       noted('docs/a.txt', R.delete, T)
       noted('docs', R.delete, T)
@@ -4499,6 +4686,28 @@ describe('the File Explorer folder', () => {
       endsUnsettled('the file the daemon refused waits for the next start')
     })
 
+    it('keeps an empty folder moved out and back in while it was not running, after its delete was sent, as a new folder', async () => {
+      await start([dir('dir:d', 'docs')])
+      const ref = String(statSync(abs('docs')).ino)
+      const away = join(realpathSync.native(base), 'away')
+      renameSync(abs('docs'), away)
+      await event(Callback.renamed, 'dir:d', 'docs', { identity: 'dir:d\ndir:d', path: away })
+      library = []
+      await folder.checkpoint(position())
+      // As it comes back from outside the folder, with no placeholder.
+      windows.strip(away)
+      renameSync(away, abs('docs'))
+      records?.push({ ref, parent: String(statSync(root).ino), time: T, reasons: R.newName })
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(Object.keys(shown())).toEqual(['docs'])
+      expect(called('create')).toContainEqual([null, 'docs', 'dir'])
+    })
+
     it('sends nothing done while a start whose batch the daemon refused waits to be tried again, and the next start sends it with its time', async () => {
       await start([item('a', 'a.txt')])
       await folder.checkpoint(position())
@@ -4865,6 +5074,25 @@ describe('the File Explorer folder', () => {
 
       expect(called('create').map((c) => c[4])).toEqual([{ at: T, base: 'v1' }])
       endsUnsettled('the daemon stand-in keeps no past versions')
+    })
+
+    it('leaves a file saved by replacement while closed whose put fails at a start where it is, for the next start, where another device renamed the file', async () => {
+      records = null
+      await start([item('a', 'a.txt'), dir('dir:d', 'docs')])
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'a.bak'))
+      writeFileSync(abs('a.txt'), 'saved while closed')
+      rmSync(abs('docs'), { recursive: true })
+      library = [item('a', 'b.txt'), dir('dir:d', 'docs')]
+      fails.add('create')
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(called('write')).toEqual([])
+      expect(shown()).toEqual({ 'a.txt': 'plain', 'b.txt': 'a\nv1' })
+      endsUnsettled('the file whose put failed waits for the next start')
     })
 
     it('sends a rename made while closed of a file saved by replacement whose put failed at the start before, with the bytes the put did not send', async () => {
