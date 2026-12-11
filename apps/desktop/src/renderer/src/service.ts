@@ -11,6 +11,7 @@ import { createRemoteAppService } from '@siastorage/core/app'
 import type { AppService } from '@siastorage/core/app'
 import { sia } from './api'
 import { paceLibraryClears } from './cacheMessages'
+import { APPROVAL_TRANSPORT_MS } from './pairing'
 
 export function createWindowService(): AppService {
   return createRemoteAppService(
@@ -20,7 +21,7 @@ export function createWindowService(): AppService {
       // Both outlive the transport's default: approval waits on a person in a
       // browser tab, and register round-trips the indexer with the new key.
       timeouts: {
-        'ds:auth:builder:waitForApproval': 5 * 60 * 1000,
+        'ds:auth:builder:waitForApproval': APPROVAL_TRANSPORT_MS,
         'ds:auth:builder:register': 60 * 1000,
         // Each makes a round trip to the indexer per file or per link, and
         // runs after any link change already under way.
