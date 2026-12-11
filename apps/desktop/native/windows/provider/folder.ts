@@ -1094,6 +1094,8 @@ export function createFolder({
   async function examine(rel: string): Promise<void> {
     // As for `save`: the next rebuild's scan examines every path.
     if (!linked) return
+    // Only while nothing else is at the path: an item's file moved there is acted on at once.
+    if (holding.has(key(rel)) && !byRel.has(key(rel))) return
     const path = abs(rel)
     const entry = byRel.get(key(rel))
     const attributes = cloud.attributes(path)
@@ -1114,7 +1116,7 @@ export function createFolder({
     // A junction or link made in the folder to somewhere else. Sending it
     // would add a library folder for it and upload what it points at.
     if (!within(realpathSync.native(root), path)) return
-    const held = cloud.placeholder(path)
+    const held = unhold(rel) ?? cloud.placeholder(path)
     if (held) {
       const { id } = parseIdentity(held.identity)
       const deleted = queue.find((change) => change.gone && change.entry.id === id)
@@ -1128,9 +1130,10 @@ export function createFolder({
         return settle(deleted.entry)
       }
       const owner = byId.get(id)
-      // A backup a program left when it saved by swapping a new file in has
-      // the item's identity, while the item's own placeholder is at its path.
-      // Its bytes are no version the library shows, so it is a new file.
+      // A backup of a swap save `holdBackup` did not mark, as one made while
+      // the provider was not running, has the item's identity, while the
+      // item's own placeholder is at its path. Its bytes are no version the
+      // library shows, so it is a new file.
       const backup =
         owner !== undefined &&
         !queued(owner) &&
@@ -1149,7 +1152,8 @@ export function createFolder({
       // sent as a new folder, and each file in it is taken out of the trash
       // as it is examined.
       const { version, sent } = parseIdentity(held.identity)
-      const putBack = !owner && !kept.has(id) && parseDirectoryProviderId(id) === null
+      // A backup `holdBackup` marked names no item to take out of the trash.
+      const putBack = id !== '' && !owner && !kept.has(id) && parseDirectoryProviderId(id) === null
       // After what is queued, as for `add`: a queued delete or rename can be
       // what frees the name the file comes back under.
       if (putBack) await drain(true)
@@ -1283,8 +1287,9 @@ export function createFolder({
       const held = cloud.placeholder(abs(rel))
       if (!held) continue
       const { id, version, sent } = parseIdentity(held.identity)
-      // A program's backup copy of a placeholder carries the same identity.
-      if (found.has(id)) continue
+      // A program's backup copy of a placeholder carries the same identity,
+      // or once `holdBackup` has marked it, one naming no item.
+      if (!id || found.has(id)) continue
       try {
         // In sync, the bytes on disk are the version's. Out of sync, they are
         // what the daemon has only if the identity names this state of them.
@@ -1326,6 +1331,10 @@ export function createFolder({
       await drain(true)
     }
     const deleted = queue.filter((change) => change.gone)
+    // A marked backup a program moved back to a deleted file's path is that
+    // item's file again. `load` skips a file naming no item, and the delete
+    // below would then trash the item on every device.
+    for (const { entry } of deleted) unhold(entry.rel)
     // The library's names win in a rebuild, as for a rename that failed.
     queue = []
     await load()
@@ -1561,6 +1570,7 @@ export function createFolder({
           !statSync(old).isDirectory() &&
           cloud.attributes(abs(rel))?.hydrated !== false
         ) {
+          holdBackup(rel, entry)
           return settle(entry)
         }
         // A folder's rename goes at once, after what is queued, which names
@@ -1711,6 +1721,9 @@ export function createFolder({
     // a file put in the old one's place just before now may not have been
     // looked at yet.
     if (swapFor(change.rel) === change) return swappedIn(change, change.rel)
+    // The program moved the marked backup back to this path, undoing its swap
+    // save, so the item is still there.
+    if (change.gone && unhold(change.rel)) return examine(change.rel)
     queue.shift()
     // A file sent since was given the item, as `index` says.
     const current = byId.get(entry.id)
@@ -1728,14 +1741,125 @@ export function createFolder({
     queue = queue.filter((other, i) => other.entry !== entry || i < at)
     // A deleted backup took the entry out of the index.
     if (change.gone) index(entry)
-    // The backup, where it is still there, keeps the same identity, which
-    // makes it a copy of this file that nothing reads. A program that means
-    // to delete it has by the time the hold passes again, and one still
-    // there is then sent as a file of its own.
     const backup = entry.rel
     reindex(entry, rel)
-    if (!change.gone) setTimeout(() => examineSoon(backup), renameHoldMs)
+    // A backup left as it is is examined once the hold passes, by when a
+    // program that means to delete it has, and one still there is then sent
+    // as a file of its own.
+    if (!change.gone && !holdBackup(backup, entry)) {
+      setTimeout(() => examineSoon(backup), renameHoldMs)
+    }
     await save(entry)
+  }
+
+  /**
+   * Each backup `holdBackup` holds, by path: where it is, the item it was the
+   * file of, and the timer that ends its hold. `examine` leaves a held path
+   * until then.
+   */
+  const holding = new Map<
+    string,
+    { rel: string; of: Entry; timer: ReturnType<typeof setTimeout> }
+  >()
+
+  /**
+   * Makes the backup a swap save left at `rel` a new file made here, where
+   * its bytes may be nowhere else, and answers whether it did. The daemon
+   * drops a replaced version that never uploaded, so a backup out of sync
+   * can be the only copy. With the item's identity, `prune` would take it
+   * for bytes the daemon holds and delete it when the library drops its
+   * folder, and a rebuild could give it the item's entry. So its identity is
+   * made to name no item, and `examine` leaves it until the hold passes, by
+   * when a program that means to delete it has. A program that undoes its
+   * swap by moving the backup back inside the hold has it named the item's
+   * file again by `unhold`.
+   *
+   * A backup in sync is left as it is. The library has its bytes as a
+   * version of the item, and keeping it would bring back a folder another
+   * device trashed. So is one under a scratch name, which is never sent, and
+   * a path that holds another item's file by the time a late callback is
+   * handled.
+   */
+  function holdBackup(rel: string, of: Entry): boolean {
+    const path = abs(rel)
+    const held = cloud.placeholder(path)
+    if (
+      scratch(basename(rel)) ||
+      !held ||
+      held.inSync ||
+      parseIdentity(held.identity).id !== of.id
+    ) {
+      return false
+    }
+    // `update` sets the size and times only with a dehydrate.
+    const copy = { identity: `\n${of.version}`, size: 0, createdAt: 0, modifiedAt: 0 }
+    let error: Error | undefined
+    let marked = false
+    try {
+      marked = cloud.update(path, { ...copy, directory: false, inSync: false })
+    } catch (e) {
+      error = e as Error
+    }
+    // An unmarked backup keeps the item's identity, which `examine` uses to
+    // tell it is a backup, and `prune` can still take it for bytes the
+    // daemon holds.
+    if (!marked) logger.warn('folder', 'backup_unmarked', { id: of.id, error })
+    // A second swap to the same backup name inside the hold starts its hold again.
+    clearTimeout(holding.get(key(rel))?.timer)
+    const hold = { rel, of, timer: setTimeout(end, renameHoldMs) }
+    function end(): void {
+      // Moved away while the item's delete is queued, it can be the item's
+      // file moved back, which `unhold` can tell only while the hold stands.
+      if (!existsSync(path) && queue.some(({ gone, entry }) => gone && entry.id === of.id)) {
+        hold.timer = setTimeout(end, renameHoldMs)
+        return
+      }
+      holding.delete(key(rel))
+      examineSoon(rel)
+    }
+    holding.set(key(rel), hold)
+    return true
+  }
+
+  /**
+   * Names the file at `rel` its item's again, and answers its placeholder,
+   * where it is a backup `holdBackup` marked that a program moved back to the
+   * item's path inside the hold, undoing its swap save, while the delete of
+   * the file it had swapped in is queued. `examine` then takes it for the
+   * deleted file put back. Left naming no item, it would be sent as a new
+   * file, and the queued delete would trash the item on every device. The
+   * identity names no bytes the daemon was sent, since the daemon has the
+   * swapped-in file's by now, so the backup's are sent as a save.
+   */
+  function unhold(rel: string): ReturnType<CloudFiles['placeholder']> {
+    const path = abs(rel)
+    if (parseIdentity(cloud.placeholder(path)?.identity ?? 'none').id !== '') return null
+    // By id, since a rebuild inside the hold makes the item a new entry.
+    const deleted = (of: Entry) =>
+      queue.find(({ gone, entry }) => gone && entry.id === of.id && key(entry.rel) === key(rel))
+        ?.entry
+    const hold = [...holding.values()].find(
+      ({ of, rel: backup }) => !existsSync(abs(backup)) && deleted(of),
+    )
+    const entry = hold && deleted(hold.of)
+    if (!hold || !entry) return null
+    const { id, version } = entry
+    const item = { identity: `${id}\n${version}`, size: 0, createdAt: 0, modifiedAt: 0 }
+    let error: Error | undefined
+    let named = false
+    try {
+      named = cloud.update(path, { ...item, directory: false, inSync: false })
+    } catch (e) {
+      error = e as Error
+    }
+    // Still naming no item, it is sent as a new file and the item is trashed.
+    if (!named) {
+      logger.warn('folder', 'backup_not_renamed_back', { id, error })
+      return null
+    }
+    clearTimeout(hold.timer)
+    holding.delete(key(hold.rel))
+    return cloud.placeholder(path)
   }
 
   /**

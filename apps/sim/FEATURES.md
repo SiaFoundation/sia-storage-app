@@ -414,6 +414,7 @@ bun sim device expect phone --label Menu
 - Tests: scenarios `windows/explorer-opens-peer-files`,
   `windows/explorer-save-reaches-peer`,
   `windows/explorer-replacing-saves-keep-the-item`,
+  `windows/explorer-swap-save-keeps-its-backup`,
   `windows/explorer-rename-and-delete-reach-peer`,
   `windows/peer-version-replaces-explorer-copy`,
   `windows/peer-rename-and-delete-reach-explorer`,

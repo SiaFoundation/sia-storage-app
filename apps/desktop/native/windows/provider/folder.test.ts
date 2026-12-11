@@ -386,15 +386,19 @@ describe('the File Explorer folder', () => {
     return answer() as T
   }
 
+  /** The `renameHoldMs` the folder was last started with. */
+  let holdMs = 5
+
   /** Starts the folder over the library as listed, as the provider does when it connects. */
-  async function start(items: ProviderItem[] = []): Promise<void> {
+  async function start(items: ProviderItem[] = [], hold = 5): Promise<void> {
     library = items
+    holdMs = hold
     folder = createFolder({
       root,
       handoffDir,
       cloud: windows.cloud,
       daemon,
-      renameHoldMs: 5,
+      renameHoldMs: hold,
     })
     await folder.refresh()
     calls.length = 0
@@ -409,7 +413,7 @@ describe('the File Explorer folder', () => {
    * the time this one's is.
    */
   const renamesSent = async () => {
-    await Bun.sleep(10)
+    await Bun.sleep(holdMs + Math.min(holdMs, 10))
     await settled()
   }
 
@@ -1953,6 +1957,18 @@ describe('the File Explorer folder', () => {
       () =>
         folder.changes(changesOf(items, deletedIds))
     const rebuild: Step = () => folder.refresh()
+    /** The provider quits and starts again over the same folder and library. */
+    const restart: Step = () => {
+      folder.detach()
+      folder = createFolder({
+        root,
+        handoffDir,
+        cloud: windows.cloud,
+        daemon,
+        renameHoldMs: holdMs,
+      })
+      return folder.refresh()
+    }
     const run = async (...steps: (Step | Step[])[]) => {
       for (const step of steps.flat()) await step()
     }
@@ -1976,6 +1992,8 @@ describe('the File Explorer folder', () => {
       name: string
       items?: ProviderItem[]
       held?: true | [id: string, rel: string]
+      /** The folder's `renameHoldMs`, 5 unless a row's steps must all fall inside one hold. */
+      hold?: number
       steps: (Step | Step[])[]
       /** Every call made to the daemon once the folder has started and `held` is read, in order, as `told` words them. */
       sends: string[]
@@ -1985,8 +2003,16 @@ describe('the File Explorer folder', () => {
       holds?: Record<string, string>
     }
 
-    async function play({ items = [item('a', 'a.txt')], held, steps, sends, shows, holds }: Case) {
-      await start(items)
+    async function play({
+      items = [item('a', 'a.txt')],
+      held,
+      hold,
+      steps,
+      sends,
+      shows,
+      holds,
+    }: Case) {
+      await start(items, hold)
       if (held) {
         const [id, rel] = held === true ? ['a', 'a.txt'] : held
         await read(id, rel, 'old!')
@@ -2188,6 +2214,73 @@ describe('the File Explorer folder', () => {
     })
 
     describe('a save a program makes by replacing the file', () => {
+      /** A hold long enough for each row's steps to fall inside it. */
+      const hold = 100
+      /** `docs/a.txt` on the PC. */
+      const inDocs: Pick<Case, 'items' | 'held' | 'hold'> = {
+        items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+        held: ['a', 'docs/a.txt'],
+        hold,
+      }
+      /** Part of the hold passes, and what it queued is done. */
+      const later =
+        (part: number): Step =>
+        async () => {
+          await Bun.sleep(hold * part)
+          await settled()
+        }
+      /**
+       * A tenth of the hold passes, and what it queued is done. The steps
+       * around it do not wait, so a timer the folder set for less than this
+       * may not fire until here.
+       */
+      const meanwhile = later(0.1)
+      /**
+       * A save of `docs/a.txt` sent and not uploaded, then a swap save over it.
+       * The stand-in daemon keeps only an item's newest bytes, as the real
+       * one drops a replaced version that never uploaded, so the backup
+       * `docs/a.txt~` holds the only copy of the first save.
+       */
+      const swapSaved = [
+        save('docs/a.txt', 'first save'),
+        examine('docs/a.txt'),
+        rename('a', 'docs/a.txt', 'docs/a.txt~'),
+        put('docs/a.txt', 'second save'),
+        examine('docs/a.txt'),
+        meanwhile,
+      ]
+      /** The same swap save, with the new file in place before the rename is called back. */
+      const swapSavedFileFirst = [
+        save('docs/a.txt', 'first save'),
+        examine('docs/a.txt'),
+        mv('docs/a.txt', 'docs/a.txt~'),
+        put('docs/a.txt', 'second save'),
+        renamed('a', 'docs/a.txt~'),
+        meanwhile,
+      ]
+      const swapSent = ['write a over v1', 'write a over saved-1']
+      /** The watch examines the backup, as it does each path a rename leaves. */
+      const backupSeen = examine('docs/a.txt~')
+      /** Another device trashes `docs`, and a page of the change feed drops it and `a`. */
+      const docsTrashed: Step = () => {
+        library = []
+        return folder.changes(changesOf([], ['dir:d', 'a']))
+      }
+      const backupSent = ['create dir docs', 'create file dir:docs/a.txt~']
+      const docsAgain = {
+        docs: 'dir:docs\ndir:docs',
+        'docs/a.txt~': signed('new-a.txt~\nlocal-1'),
+      }
+      const bothSaves = { a: 'second save', 'new-a.txt~': 'first save' }
+      /** `a` in the library once the swap save is sent. */
+      const swapped = item('a', 'a.txt', {
+        parentId: 'dir:d',
+        contentVersion: 'saved-2',
+        uploaded: false,
+      })
+      /** Another device renames `docs` to `papers`, then trashes it, and the hold passes. */
+      const papersTrashed = [page([dir('dir:d', 'papers'), swapped]), docsTrashed, holdsEnd]
+
       it.each<Case>([
         {
           name: 'sends a file a program wrote in place of the old one as a save of the same file',
@@ -2295,7 +2388,308 @@ describe('the File Explorer folder', () => {
           sends: ['write a over v1', 'create file a.txt~'],
           holds: { 'new-a.txt~': 'old!', a: 'swapped in' },
         },
+        {
+          name: 'sends the backup of a swap save as a new file once the hold passes when another device trashes its folder inside the hold',
+          ...inDocs,
+          steps: [...swapSaved, backupSeen, docsTrashed, holdsEnd],
+          sends: [...swapSent, ...backupSent],
+          shows: docsAgain,
+          holds: bothSaves,
+        },
+        ...[
+          { how: 'a rebuild', steps: [rebuild] },
+          { how: 'a restart', steps: [restart] },
+        ].map(({ how, steps }) => ({
+          name: `keeps the backup of a swap save and sends it as a new file when ${how} inside the hold finds its folder dropped`,
+          ...inDocs,
+          steps: [...swapSaved, () => void (library = []), ...steps, holdsEnd],
+          sends: [...swapSent, 'list workingset', ...backupSent],
+          shows: docsAgain,
+          holds: bothSaves,
+        })),
+        {
+          name: 'leaves the backup of a swap save where it is, naming no item, when another device renames its folder and trashes it inside the hold',
+          ...inDocs,
+          steps: [...swapSaved, papersTrashed],
+          sends: swapSent,
+          shows: { papers: 'dir:d\ndir:d', 'papers/a.txt~': '\nsaved-1' },
+          holds: { a: 'second save' },
+        },
+        {
+          name: 'sends the backup of a swap save left in a folder another device renamed and trashed at the next rebuild',
+          ...inDocs,
+          steps: [...swapSaved, papersTrashed, rebuild],
+          sends: [
+            ...swapSent,
+            'list workingset',
+            'create dir papers',
+            'create file dir:papers/a.txt~',
+          ],
+          shows: {
+            papers: 'dir:papers\ndir:papers',
+            'papers/a.txt~': signed('new-a.txt~\nlocal-1'),
+          },
+          holds: bothSaves,
+        },
+        {
+          name: 'sends nothing more, and lets the folder go, when another device trashes it and the program deletes the backup inside the hold',
+          ...inDocs,
+          steps: [...swapSaved, docsTrashed, backupSeen, remove('a', 'docs/a.txt~'), holdsEnd],
+          sends: swapSent,
+          shows: {},
+          holds: { a: 'second save' },
+        },
+        {
+          name: 'sends nothing for the backup of a swap save the watch examines inside the hold before the program deletes it',
+          ...inDocs,
+          steps: [...swapSaved, backupSeen, remove('a', 'docs/a.txt~'), holdsEnd],
+          sends: swapSent,
+          shows: { docs: 'dir:d\ndir:d', 'docs/a.txt': signed('a\nsaved-2') },
+          holds: { a: 'second save' },
+        },
+        {
+          name: 'sends the backup as a new file once the hold passes when the new file was in place before the rename was called back and another device trashes its folder inside the hold',
+          ...inDocs,
+          steps: [...swapSavedFileFirst, docsTrashed, holdsEnd],
+          sends: [...swapSent, ...backupSent],
+          shows: docsAgain,
+          holds: bothSaves,
+        },
+        {
+          name: 'sends nothing for the backup the watch examines inside the hold before the program deletes it, when the new file was in place before the rename was called back',
+          ...inDocs,
+          steps: [...swapSavedFileFirst, backupSeen, remove('a', 'docs/a.txt~'), holdsEnd],
+          sends: swapSent,
+          holds: { a: 'second save' },
+        },
+        {
+          name: "sends nothing for the backup of a second swap save made inside the first one's hold, when the program deletes it before its own hold passes",
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            later(0.4),
+            remove('a', 'docs/a.txt~'),
+            rename('a', 'docs/a.txt', 'docs/a.txt~'),
+            put('docs/a.txt', 'third save'),
+            examine('docs/a.txt'),
+            // Past the end of the first swap's hold, inside the second's.
+            later(0.65),
+            remove('a', 'docs/a.txt~'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'write a over saved-2'],
+          holds: { a: 'third save' },
+        },
+        {
+          name: 'keeps the item, with the first save for its newest bytes, when the program undoes its swap save inside the hold',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            remove('a', 'docs/a.txt'),
+            mv('docs/a.txt~', 'docs/a.txt'),
+            examine('docs/a.txt'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'write a over saved-2'],
+          shows: { docs: 'dir:d\ndir:d', 'docs/a.txt': signed('a\nsaved-3') },
+          holds: { a: 'first save' },
+        },
+        {
+          name: 'keeps the item when the folder is read past the end of the hold after the program undoes its swap save near that end',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            later(0.7),
+            remove('a', 'docs/a.txt'),
+            mv('docs/a.txt~', 'docs/a.txt'),
+            // Past the end of the swap's hold, before the delete is sent.
+            later(0.5),
+            examine('docs/a.txt'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'write a over saved-2'],
+          holds: { a: 'first save' },
+        },
+        {
+          name: 'keeps the item when the program undoes its swap save and the folder is not read before the delete is due',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            remove('a', 'docs/a.txt'),
+            mv('docs/a.txt~', 'docs/a.txt'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'write a over saved-2'],
+          holds: { a: 'first save' },
+        },
+        {
+          name: "keeps the item when the daemon's link closes and opens again after the program undoes its swap save",
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            remove('a', 'docs/a.txt'),
+            mv('docs/a.txt~', 'docs/a.txt'),
+            () => void (library = [dir('dir:d', 'docs'), swapped]),
+            () => folder.detach(),
+            rebuild,
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'list workingset', 'write a over saved-2'],
+          holds: { a: 'first save' },
+        },
+        {
+          name: 'keeps the item when the program undoes its swap save after a rebuild inside the hold',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            () => void (library = [dir('dir:d', 'docs'), swapped]),
+            rebuild,
+            remove('a', 'docs/a.txt'),
+            mv('docs/a.txt~', 'docs/a.txt'),
+            examine('docs/a.txt'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'list workingset', 'write a over saved-2'],
+          holds: { a: 'first save' },
+        },
+        {
+          name: 'sends the backup of a swap save once, after the hold, when a rebuild inside the hold finds the library unchanged',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            () => void (library = [dir('dir:d', 'docs'), swapped]),
+            rebuild,
+            // A file made inside the hold, which is sent before the backup.
+            put('docs/b.txt'),
+            examine('docs/b.txt'),
+            holdsEnd,
+          ],
+          sends: [
+            ...swapSent,
+            'list workingset',
+            'create file dir:d/b.txt',
+            'create file dir:d/a.txt~',
+          ],
+          holds: { ...bothSaves, 'new-b.txt': 'made here' },
+        },
+        {
+          name: 'sends the backup of a swap save as a new file once the hold passes when a rebuild inside the hold fails to list the library',
+          ...inDocs,
+          steps: [
+            ...swapSaved,
+            () => fails.add('list'),
+            () => folder.refresh().catch(() => {}),
+            () => fails.delete('list'),
+            holdsEnd,
+          ],
+          sends: [...swapSent, 'list workingset', 'create file dir:d/a.txt~'],
+          holds: bothSaves,
+        },
+        {
+          name: 'lets a folder another device trashed inside the hold go with the backup of an uploaded version, whose bytes the library has',
+          ...inDocs,
+          steps: [
+            rename('a', 'docs/a.txt', 'docs/a.txt~'),
+            put('docs/a.txt', 'second save'),
+            examine('docs/a.txt'),
+            meanwhile,
+            docsTrashed,
+            holdsEnd,
+          ],
+          sends: ['write a over v1'],
+          shows: {},
+          holds: { a: 'second save' },
+        },
+        {
+          name: 'lets a folder another device trashed go where the trash arrives before the swap save is seen',
+          ...inDocs,
+          steps: [
+            save('docs/a.txt', 'first save'),
+            examine('docs/a.txt'),
+            rename('a', 'docs/a.txt', 'docs/a.txt~'),
+            put('docs/a.txt', 'second save'),
+            docsTrashed,
+            examine('docs/a.txt'),
+            holdsEnd,
+          ],
+          sends: swapSent,
+          shows: {},
+        },
       ])('$name', play)
+
+      it('leaves another file alone that is at the backup path by the time a late rename callback is handled', async () => {
+        await start([item('a', 'a.txt'), item('b', 'b.txt')], hold)
+        await read('a', 'a.txt', 'aaa!')
+        await read('b', 'b.txt', 'bbb!')
+        // Saves that have not uploaded, so both files are out of sync.
+        write('a.txt', 'a saved')
+        await folder.examine('a.txt')
+        write('b.txt', 'b saved')
+        await folder.examine('b.txt')
+        calls.length = 0
+        renameSync(abs('a.txt'), abs('x.txt'))
+        renameSync(abs('x.txt'), abs('y.txt'))
+        renameSync(abs('b.txt'), abs('x.txt'))
+        writeFileSync(abs('a.txt'), 'new a')
+        await event(Callback.renamed, 'a', 'x.txt', { identity: 'a\nsaved-1' })
+
+        expect(windows.of(abs('x.txt'))?.identity.split('\n')[0]).toBe('b')
+      })
+
+      it('sends a library file at the backup name the backup once, as its new version, when a swap save replaces it', async () => {
+        await start([item('a', 'f.txt'), item('b', 'f.txt.bak')], hold)
+        await read('a', 'f.txt', 'aaa!')
+        await read('b', 'f.txt.bak', 'bbb!')
+        calls.length = 0
+        renameSync(abs('f.txt'), abs('f.txt.bak'))
+        writeFileSync(abs('f.txt'), 'new a')
+        await event(Callback.deleted, 'b', 'f.txt.bak', { identity: 'b\nv1' })
+        await event(Callback.renamed, 'a', 'f.txt.bak', { identity: 'a\nv1' })
+        await renamesSent()
+
+        expect(told()).toEqual(['write b over v1', 'write a over v1'])
+      })
+
+      it('trashes a file renamed to a held backup name and deleted there, without waiting for the hold', async () => {
+        await start([item('a', 'a.txt')], hold)
+        await read('a', 'a.txt', 'old!')
+        write('a.txt', 'first save')
+        await folder.examine('a.txt')
+        calls.length = 0
+        renameSync(abs('a.txt'), abs('a.txt~'))
+        await event(Callback.renamed, 'a', 'a.txt~')
+        writeFileSync(abs('a.txt'), 'second save')
+        await folder.examine('a.txt')
+        // The program deletes its backup, and the person renames the saved
+        // file to the backup's name and deletes it, all inside the hold.
+        rmSync(abs('a.txt~'))
+        renameSync(abs('a.txt'), abs('a.txt~'))
+        await event(Callback.renamed, 'a', 'a.txt~')
+        rmSync(abs('a.txt~'))
+        await event(Callback.deleted, 'a', 'a.txt~', { identity: 'a\nsaved-2' })
+        await folder.examine('a.txt~')
+        // The daemon's link closes and opens again inside the hold.
+        folder.detach()
+        await folder.refresh()
+
+        expect(told()).toEqual(['write a over saved-1', 'trash a', 'list workingset'])
+      })
+
+      it('lets a folder another device trashed go with a backup under a scratch name left in it', async () => {
+        await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })], hold)
+        await read('a', 'docs/a.txt', 'old!')
+        write('docs/a.txt', 'first save')
+        await folder.examine('docs/a.txt')
+        calls.length = 0
+        renameSync(abs('docs/a.txt'), abs('docs/~WRL0001.tmp'))
+        writeFileSync(abs('docs/a.txt'), 'second save')
+        await event(Callback.renamed, 'a', 'docs/~WRL0001.tmp')
+        library = []
+        await folder.changes(changesOf([], ['dir:d', 'a']))
+        await renamesSent()
+
+        expect(shown()).toEqual({})
+      })
     })
 
     it.each<{ name: string; steps: (Step | Step[])[]; open?: boolean }>([
@@ -3053,6 +3447,21 @@ describe('the File Explorer folder', () => {
   })
 
   describe('removing the folder on sign-out', () => {
+    it('keeps the backup a swap save left inside its hold', async () => {
+      await start([item('a', 'a.txt')], 200)
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'first save')
+      await folder.examine('a.txt')
+      renameSync(abs('a.txt'), abs('a.txt~'))
+      await event(Callback.renamed, 'a', 'a.txt~')
+      writeFileSync(abs('a.txt'), 'swapped in')
+      await folder.examine('a.txt')
+      folder.detach()
+
+      expect(prune(windows.cloud, root)).toBe('unsent')
+      expect(readFileSync(abs('a.txt~'), 'utf8')).toBe('first save')
+    })
+
     it('deletes everything the library holds, and the folder with it, reporting each file and folder it looks at', async () => {
       await start([
         dir('dir:d', 'docs'),
