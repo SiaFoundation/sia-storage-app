@@ -78,22 +78,23 @@ async function newestFirst(
  * name and folder decides which version is current, so one shared value
  * would leave the order to the ids. One statement for every row: the ids go
  * in as a JSON array and each row's place in it is its offset from `base`.
- * `folderChange` keeps each row's stamp from before, as `restampTo` does.
+ * `folderChangeAt`, the time of a folder's delete, keeps each row's stamp from
+ * before, as `restampTo` does.
  */
 async function stampInOrder(
   tx: DatabaseAdapter,
   rows: { id: string }[],
   base: number,
   set?: { sql: string; values: SQLParam[] },
-  folderChange = false,
+  folderChangeAt?: number,
 ): Promise<void> {
   if (rows.length === 0) return
-  const stamp = folderChange ? restampTo('? - j.key') : 'updatedAt = ? - j.key'
+  const stamp = folderChangeAt === undefined ? 'updatedAt = ? - j.key' : restampTo('? - j.key', '?')
   await tx.runAsync(
     `UPDATE files SET ${set ? `${set.sql}, ${stamp}` : stamp}
      FROM json_each(?) j WHERE files.id = j.value`,
     ...(set?.values ?? []),
-    ...(folderChange ? [base, base] : [base]),
+    ...(folderChangeAt === undefined ? [base] : [folderChangeAt, base, base]),
     JSON.stringify(rows.map((r) => r.id)),
   )
 }
@@ -157,7 +158,7 @@ export async function trashFilesAndThumbnails(
       // Above every row's own clock, not only the wall clock: a row can carry
       // another device's later clock, and a lower stamp would lose the sync race.
       const base = opts.base ?? Math.max(now, (rows[0]?.updatedAt ?? 0) + rows.length)
-      await stampInOrder(tx, rows, base, set, opts.folder !== undefined)
+      await stampInOrder(tx, rows, base, set, opts.folder === undefined ? undefined : now)
     }
     // Stamped with the time even for `aboveOwn`, since a thumbnail's trash
     // never leaves this device: its metadata carries no trashedAt and its
@@ -523,13 +524,19 @@ export async function restoreFilesAndThumbnails(
       await flagObjectsForFiles(tx, batch)
     }
     // The folder is back, so a file another device put in it before its
-    // delete, arriving later, stays in it.
+    // delete, arriving later, stays in it. So does an older version of a
+    // file a shell's batch deleted by itself, which is trashed with no folder.
     await recordFolderRestores(
       tx,
-      trashed.flatMap((r) =>
+      trashed.map((r) =>
         r.trashedFolder === null
-          ? []
-          : [{ path: r.trashedFolder, at: r.trashedAt, restoredAt: now }],
+          ? {
+              path: r.fromPath === '' ? r.name : `${r.fromPath}/${r.name}`,
+              file: true,
+              at: r.trashedAt,
+              restoredAt: now,
+            }
+          : { path: r.trashedFolder, at: r.trashedAt, restoredAt: now },
       ),
     )
     await recalculateCurrentForGroups(tx, groups)
@@ -612,6 +619,16 @@ export async function autoPurgeOldTrashedFiles(
     },
   )
 }
+
+/**
+ * Whether `trashOlderVersions` trashed a row, by the stamps it left. It
+ * stamps a version one above its own `updatedAt`, which is at least
+ * OLDER_VERSION_TRASH_AGE before the time it trashes the version at. Every
+ * other trash stamps its rows counting down from its time or later, one per
+ * row.
+ */
+export const trashedAsOlderVersion = (row: { updatedAt: number; trashedAt: number }): boolean =>
+  row.updatedAt <= row.trashedAt - OLDER_VERSION_TRASH_AGE + 1
 
 /**
  * Moves older versions to the trash a day after a newer version replaced

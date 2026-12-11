@@ -203,8 +203,10 @@ export {
   applyPathChangesToArrivals,
   recordFolderDeletesRetrashed,
   recordFolderRestoresOfTrashed,
+  stampShellSave,
 } from './pathChanges'
 export * from './mountCopies'
+export * from './providerBatch'
 export * from './providerChanges'
 export {
   clearObjectIfUnchanged,

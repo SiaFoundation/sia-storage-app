@@ -568,17 +568,17 @@ async function processBatch(
           updatedAt: e.fileRecord.updatedAt,
         })),
     )
-    // Another device's later delete of a folder deleted here moves its files
-    // to that delete's trash entry, the one a restore will name. The delete
-    // recorded here takes that entry, matched to the trashed rows by the one
-    // they are in before the upsert replaces it.
+    // Another device's later delete of a folder or file deleted here moves
+    // the files to that delete's trash entry, the one a restore will name.
+    // The delete recorded here takes that entry, matched to the trashed rows
+    // by the one they are in before the upsert replaces it.
     await tx.files.recordFolderDeletesRetrashed(
       winners.flatMap((e) =>
-        e.kind === 'update' && e.isFile && e.fileRecord.trashedAt != null && e.trashedFolder
+        e.kind === 'update' && e.isFile && e.fileRecord.trashedAt != null
           ? [
               {
                 id: e.fileRecord.id,
-                trashedFolder: e.trashedFolder,
+                trashedFolder: e.trashedFolder ?? null,
                 trashedAt: e.fileRecord.trashedAt,
               },
             ]

@@ -19,6 +19,7 @@ import { migration_20261125_120000_objects_file_indexer_index } from './20261125
 import { migration_20261209_120000_path_changes } from './20261209_120000_path_changes'
 import { migration_20261214_120000_files_added_elsewhere_at } from './20261214_120000_files_added_elsewhere_at'
 import { migration_20261217_120000_files_restamped } from './20261217_120000_files_restamped'
+import { migration_20261217_130000_files_restamped_at } from './20261217_130000_files_restamped_at'
 
 export const coreMigrations: Migration[] = [
   migration_0001_init_schema,
@@ -41,6 +42,7 @@ export const coreMigrations: Migration[] = [
   migration_20261209_120000_path_changes,
   migration_20261214_120000_files_added_elsewhere_at,
   migration_20261217_120000_files_restamped,
+  migration_20261217_130000_files_restamped_at,
 ]
 
 export function sortMigrations(migrations: Migration[]): Migration[] {

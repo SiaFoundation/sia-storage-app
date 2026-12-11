@@ -4,6 +4,7 @@ import type { Account, Host, ObjectsCursor, SdkAdapter } from '../adapters/sdk'
 import type { DehydrateResult, Mount, MountChanges, ResendResult } from '../adapters/mount'
 import type { ThumbnailResult } from '../adapters/thumbnail'
 import type {
+  ProviderBatchApplied,
   Directory,
   AppendToOpenImportResult,
   DirectoryWithCount,
@@ -31,6 +32,8 @@ import type { ContentHash } from '../lib/contentHash'
 import type { TransferSpeedSnapshot } from '../lib/transferSpeed'
 import type { ChangeSource } from './events'
 import type {
+  ProviderBatch,
+  ProviderBatchOutcome,
   ProviderChanges,
   ProviderFetchResult,
   ProviderRangeResult,
@@ -357,12 +360,13 @@ export interface AppService {
     ): Promise<void>
     /**
      * Records, for each folder delete here that took one of `arriving` into
-     * the trash, the trash entry another device's later trashed version puts
+     * the trash, and each delete of one of them a shell's batch made by
+     * itself, the trash entry another device's later trashed version puts
      * that file in, for sync-down to call before it writes those versions
      * (`ops.recordFolderDeletesRetrashed`).
      */
     recordFolderDeletesRetrashed(
-      arriving: { id: string; trashedFolder: string; trashedAt: number }[],
+      arriving: { id: string; trashedFolder: string | null; trashedAt: number }[],
     ): Promise<void>
     /** Trashes files and their thumbnails. */
     trash(ids: string[]): Promise<void>
@@ -441,6 +445,12 @@ export interface AppService {
     getLost(indexerURL: string): Promise<FileRecordRow[]>
     /** Returns all versions of a file, ordered by updatedAt DESC. */
     getVersionHistory(name: string, directoryId: string | null): Promise<FileRecord[]>
+    /** The stamp for bytes a storage-provider shell saved at `at` while it was not running, edited from the version `baseId`, among the versions at this name. Moves up the versions that belong above them (`ops.stampShellSave`). */
+    stampShellSave(
+      name: string,
+      directoryId: string | null,
+      save: { at: number; baseId?: string },
+    ): Promise<number>
     /**
      * Adds bytes already in managed storage under `version.id` as the newest
      * version of the file `replacesId` belongs to, with its tags and a local
@@ -455,6 +465,12 @@ export interface AppService {
     ): Promise<'added' | 'unchanged' | 'stale' | 'missing'>
     /** Renames all versions of a file. */
     renameFile(id: string, newName: string): Promise<void>
+    /**
+     * Applies a storage-provider shell's batch of changes made while it was
+     * not running (`ops.applyProviderBatch`). `provider.applyBatch` calls
+     * this and then settles the mount's copies, and is the call a shell makes.
+     */
+    applyProviderBatch(batch: ProviderBatch): Promise<ProviderBatchApplied>
     /** Moves all versions of a file to a directory. */
     moveFile(id: string, dirId: string | null): Promise<void>
     /** Moves all versions of every given file to a directory (null to unfile). */
@@ -1253,14 +1269,23 @@ export interface AppService {
     /**
      * Creates a folder, or a file from bytes already staged at `srcPath` inside
      * the handoff directory. A created file is queued for upload, not uploaded
-     * here.
+     * here, and is the next version of the file at that name, or a new file.
+     *
+     * `saved` is given by a shell for bytes it found saved while it was not
+     * running: `at` is when they were saved, and `base` the content version
+     * they were edited from. The bytes are stamped no earlier than `at`, later
+     * than `base`, and later than another device's version that follows a
+     * recorded move to this name. Bytes already there add nothing. Without
+     * `saved` the bytes are stamped as saved now, after any file at that name.
+     * Bytes that are not the current version answer `stale`.
      */
     create(
       parentId: string | null,
       name: string,
       kind: ProviderItemKind,
       srcPath?: string,
-    ): Promise<ProviderItem>
+      saved?: { at: number; base: string | null },
+    ): Promise<ProviderWriteResult>
     /**
      * Replaces a file's bytes from `srcPath` and queues it for upload, as a
      * new version. Bytes the current version already has make no version,
@@ -1288,6 +1313,12 @@ export interface AppService {
      * version of the file has that content version.
      */
     restore(id: string, version: string): Promise<ProviderItem | null>
+    /**
+     * Applies, in one transaction, what a shell found changed in its folder
+     * while it was not running, by the rule `ops.applyProviderBatch`
+     * states. Answers each file entry's outcome, in order.
+     */
+    applyBatch(batch: ProviderBatch): Promise<{ files: ProviderBatchOutcome[] }>
     /**
      * The current version's file id for each file item, in order. Folders and
      * ids with no visible file are left out.
