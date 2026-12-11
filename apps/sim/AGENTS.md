@@ -349,16 +349,18 @@ device has `finderList()`, `finderRead()`, `finderWrite()`, `finderRename()`,
 `finderRemove()`, `isCloudOnly()` and `extensionLog()`. A `windows` device has
 the same for its File Explorer folder, `explorerList()`, `explorerRead()`,
 `explorerWrite()`, `explorerRename()` and `explorerRemove()`, with
-`explorerRecycle()`, which deletes a file to the Recycle Bin as File
-Explorer's Delete does, `explorerHash()`, which hashes a file in the VM that
-is too large to bring to this Mac, `holdOpen()` and `release()`, which
+`explorerRecycle()`, which deletes a file or a folder to the Recycle Bin as
+File Explorer's Delete does, `explorerHash()`, which hashes a file in the VM
+that is too large to bring to this Mac, `holdOpen()` and `release()`, which
 have a program keep a file open that nobody else may rename or delete, and
 `saveTwiceWhileSending()`, which saves a file twice in place keeping its size
 and modified time, the second time once the provider has a copy of the first
 in its handoff folder. Each of these is an ordinary file operation made in
 the VM by the agent, which reaches the app's provider through Windows. `freeUpSpace()` and
 `keepOnDevice()` choose those commands from File Explorer's own menu for the
-file. `killDaemon()` kills the daemon by the pid its lock file holds, which
+file. `clock()` reads the VM's clock, and `forgetJournalPosition()`, run
+while the app is quit, has the provider's next start find no usable position
+in the change journal. `killDaemon()` kills the daemon by the pid its lock file holds, which
 `daemonPid()` reads, and leaves the app to start another. `diskWritten()`
 reads the write counter of the VM's `C:` drive, and `cli()` runs a `sia`
 command from the worktree's source with the device's data directory.

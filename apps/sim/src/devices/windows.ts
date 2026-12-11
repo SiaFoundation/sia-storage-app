@@ -1009,7 +1009,10 @@ if ($p.ExitCode) {
     await this.host.agent('/file/remove', { path: this.explorerPath(path) })
   }
 
-  /** Deletes a file in the folder as File Explorer's Delete does, by moving it to the Recycle Bin. */
+  /**
+   * Deletes a file or a folder in the folder as File Explorer's Delete does,
+   * by moving it to the Recycle Bin.
+   */
   async explorerRecycle(path: string): Promise<void> {
     const out = await this.host.agent<{ exitCode: number; stderr: string }>('/exec', {
       command: [
@@ -1018,13 +1021,66 @@ if ($p.ExitCode) {
         '-Command',
         `$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName Microsoft.VisualBasic
-[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:SIM_FILE, 'OnlyErrorDialogs', 'SendToRecycleBin')`,
+if (Test-Path -LiteralPath $env:SIM_FILE -PathType Container) {
+  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:SIM_FILE, 'OnlyErrorDialogs', 'SendToRecycleBin')
+} else {
+  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:SIM_FILE, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}`,
       ],
       env: { SIM_FILE: this.explorerPath(path) },
     })
     if (out.exitCode !== 0) {
       throw new Error(`Moving ${path} to the Recycle Bin failed: ${out.stderr.trim()}`)
     }
+  }
+
+  /**
+   * Makes the position the provider saved in the volume's change journal name
+   * another journal, as a journal deleted and made again does, so that at its
+   * next start it cannot tell when the changes made since were made. Run
+   * while the app is quit.
+   */
+  async forgetJournalPosition(): Promise<void> {
+    const out = await this.host.agent<{ exitCode: number; stderr: string }>('/exec', {
+      command: [
+        GUEST.bun,
+        '-e',
+        `const { Database } = require('bun:sqlite')
+const { readdirSync } = require('node:fs')
+const dir = process.env.SIM_DIR
+let saved = 0
+for (const name of readdirSync(dir).filter((n) => n.endsWith('.db'))) {
+  const db = new Database(require('node:path').join(dir, name))
+  saved += db.run("UPDATE meta SET value = json_set(value, '$.journal', '1') WHERE key = 'position'").changes
+  db.close()
+}
+if (saved === 0) throw new Error('No saved position in ' + dir)`,
+      ],
+      env: { SIM_DIR: `${this.dataDir}\\provider` },
+    })
+    if (out.exitCode !== 0) {
+      throw new Error(`Changing the saved journal position failed: ${out.stderr.trim()}`)
+    }
+  }
+
+  /** The VM's clock, in milliseconds since 1970, which stamps what is done in its folder. */
+  async clock(): Promise<number> {
+    const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
+      '/exec',
+      {
+        command: [
+          'powershell.exe',
+          '-NoProfile',
+          '-Command',
+          '[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+        ],
+      },
+    )
+    const now = Number(out.stdout.trim())
+    if (out.exitCode !== 0 || !Number.isFinite(now)) {
+      throw new Error(`Reading the VM's clock failed: ${out.stderr.trim()}`)
+    }
+    return now
   }
 
   /** The programs `holdOpen` started, by the path each holds, with the file that ends it. */
