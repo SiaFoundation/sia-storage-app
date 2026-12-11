@@ -90,6 +90,8 @@ them.
 pass against a real core library over seeded random sequences of what a person
 does in the folder and checks the library afterwards, and `bun run --cwd
 apps/desktop test:random` runs it for as many seeds as asked.
+`randomProvider.ts` runs the whole provider the same way, with Windows stood
+in for by `fakeCloud.ts`.
 
 Opening a placeholder to read its data makes Windows fetch the whole file
 first, through the provider. From the provider's own thread that open waits on
