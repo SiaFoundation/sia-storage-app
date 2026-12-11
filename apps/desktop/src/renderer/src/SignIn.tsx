@@ -68,7 +68,16 @@ export function SignIn({ onDone }: { onDone: () => void }) {
   const [generated, setGenerated] = useState<string[] | null>(null)
   const [entered, setEntered] = useState<string[]>(emptySlots)
   const [saved, setSaved] = useState(false)
-  const [copied, setCopied] = useState(false)
+  /** Which Copy button shows Copied, for COPIED_MS after it was used. */
+  const [copied, setCopied] = useState<'phrase' | 'link' | null>(null)
+  /** The approval page's link while the browser wait runs. */
+  const [approvalUrl, setApprovalUrl] = useState<string | null>(null)
+  /**
+   * Why Open link again or Copy link failed. Kept apart from `error` and shown
+   * only while the wait runs, so it cannot cover the phrase screen's own
+   * problems once the approval arrives.
+   */
+  const [linkError, setLinkError] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [step, setStep] = useState<PairingStep>('idle')
   const [checked, setChecked] = useState<Checked<PhraseCheck>>({ phrase: '', result: 'idle' })
@@ -96,7 +105,7 @@ export function SignIn({ onDone }: { onDone: () => void }) {
 
   useEffect(() => {
     if (!copied) return
-    const timer = setTimeout(() => setCopied(false), COPIED_MS)
+    const timer = setTimeout(() => setCopied(null), COPIED_MS)
     return () => clearTimeout(timer)
   }, [copied])
 
@@ -140,11 +149,16 @@ export function SignIn({ onDone }: { onDone: () => void }) {
   async function connect() {
     const ticket = ++attempt.current
     setError(null)
+    setApprovalUrl(null)
+    setLinkError(null)
+    setCopied(null)
     // Busy from the first line: a second click before the first step is
     // reported would start a second request.
     setStep('requesting')
     try {
-      const answer = await requestApproval(app, setStep)
+      const answer = await requestApproval(app, setStep, (url) => {
+        if (ticket === attempt.current) setApprovalUrl(url)
+      })
       if (ticket !== attempt.current) return
       setReconnecting(answer.reconnecting)
       setMode(answer.reconnecting ? 'existing' : 'new')
@@ -169,10 +183,33 @@ export function SignIn({ onDone }: { onDone: () => void }) {
     }
   }
 
+  async function openApprovalUrl(url: string) {
+    const ticket = attempt.current
+    setLinkError(null)
+    try {
+      await sia.openUrl(url)
+    } catch {
+      if (ticket === attempt.current) {
+        setLinkError('Could not open your browser. Copy the link and open it there.')
+      }
+    }
+  }
+
+  async function copyApprovalUrl(url: string) {
+    const ticket = attempt.current
+    setLinkError(null)
+    try {
+      await sia.copyText(url)
+      if (ticket === attempt.current) setCopied('link')
+    } catch {
+      if (ticket === attempt.current) setLinkError('Could not copy the link.')
+    }
+  }
+
   async function copy() {
     try {
       await navigator.clipboard.writeText(toPhrase(slots))
-      setCopied(true)
+      setCopied('phrase')
     } catch {
       setError('Could not copy the phrase. Select it and copy by hand.')
     }
@@ -204,6 +241,29 @@ export function SignIn({ onDone }: { onDone: () => void }) {
         <div className="mt-4 flex min-h-[32px] flex-col gap-1.5">
           {problem ? <p className="m-0 text-[11px] text-red">{problem}</p> : null}
           {busy ? <p className="m-0 text-[11px] text-secondary">{PROGRESS[step]}</p> : null}
+          {step === 'awaiting-approval' && approvalUrl !== null && !cancelling ? (
+            // The browser tab may have been closed, or the person approving
+            // may be at another machine and need the link sent to them.
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                className={LINK}
+                onClick={() => void openApprovalUrl(approvalUrl)}
+              >
+                Open link again
+              </button>
+              <button
+                type="button"
+                className={LINK}
+                onClick={() => void copyApprovalUrl(approvalUrl)}
+              >
+                {copied === 'link' ? 'Copied' : 'Copy link'}
+              </button>
+            </div>
+          ) : null}
+          {step === 'awaiting-approval' && linkError ? (
+            <p className="m-0 text-[11px] text-red">{linkError}</p>
+          ) : null}
         </div>
 
         <div className="mt-auto flex justify-end">
@@ -289,7 +349,7 @@ export function SignIn({ onDone }: { onDone: () => void }) {
                 onClick={() => void copy()}
                 disabled={busy || generated === null}
               >
-                {copied ? 'Copied' : 'Copy'}
+                {copied === 'phrase' ? 'Copied' : 'Copy'}
               </button>
               <label className="flex items-center gap-1.5 text-[11px] leading-[1.3] text-secondary">
                 <input

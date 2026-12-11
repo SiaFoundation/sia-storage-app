@@ -36,17 +36,29 @@ export const UNVERIFIED =
   'Could not check that phrase with the indexer. Try again, or choose Start over to reconnect.'
 export const DAEMON_DOWN = 'Sia Storage is not running. Quit and reopen the app.'
 export const REQUEST_FAILED = 'Could not reach the indexer. Check your connection and try again.'
-export const NOT_APPROVED = 'The connection was not approved.'
+export const NOT_APPROVED = 'The approval did not come through. Choose Connect to try again.'
+export const APPROVAL_TIMED_OUT =
+  'No approval came within five minutes. Choose Connect to get a new link.'
 export const OTHER_ACCOUNT = `This ${terms.computer} still holds another account's data. Enter that account's recovery phrase.`
 export const REGISTER_FAILED = 'Could not finish signing in. Choose Start over to reconnect.'
 export const CONNECT_FAILED = 'Signed in, but connecting failed. Try again.'
 export const SIGN_IN_FAILED = 'Something went wrong. Try again.'
+
+/** How long sign-in waits for a person to approve in the browser. */
+export const APPROVAL_WAIT_MS = 5 * 60 * 1000
+/**
+ * The transport's limit on the same wait. It runs past APPROVAL_WAIT_MS so the
+ * renderer's own timer in `requestApproval` always ends the wait first, and a
+ * transport timeout is never mistaken for a denial.
+ */
+export const APPROVAL_TRANSPORT_MS = APPROVAL_WAIT_MS + 30 * 1000
 
 const FORM_MESSAGES: Record<string, true> = {
   [INVALID_PHRASE]: true,
   [DAEMON_DOWN]: true,
   [REQUEST_FAILED]: true,
   [NOT_APPROVED]: true,
+  [APPROVAL_TIMED_OUT]: true,
   [REGISTER_FAILED]: true,
   [CONNECT_FAILED]: true,
   [OTHER_ACCOUNT]: true,
@@ -114,13 +126,16 @@ export async function generateRecoveryPhrase(app: AppService): Promise<string> {
 /**
  * Asks the indexer for a connection and waits for it to be approved. `onStep`
  * reports where it is, because the approval wait is minutes long and a surface
- * with no progress reads as a hang.
+ * with no progress reads as a hang. `onApprovalUrl` gets the approval page's
+ * link before the wait starts, since the person approving may be at another
+ * machine and need it copied there.
  *
  * Resolves to whether the approving account already uses this app.
  */
 export async function requestApproval(
   app: AppService,
   onStep: (step: PairingStep) => void,
+  onApprovalUrl: (url: string) => void = () => {},
 ): Promise<{ reconnecting: boolean }> {
   onStep('requesting')
   let approvalUrl: string
@@ -132,20 +147,34 @@ export async function requestApproval(
     throw new Error((await sia.daemonReachable()) ? REQUEST_FAILED : DAEMON_DOWN)
   }
 
+  onApprovalUrl(approvalUrl)
   onStep('awaiting-approval')
   await sia.openUrl(approvalUrl)
+  // The wait ends on whichever comes first, this timer or the daemon's answer.
+  // Telling a timeout apart afterwards, by the clock or by the transport's
+  // error text, goes wrong when the computer sleeps mid-wait: the wall clock keeps
+  // running while timers pause, so a denial after waking reads as a timeout.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const outOfTime = new Promise<'timed-out'>((resolve) => {
+    timer = setTimeout(() => resolve('timed-out'), APPROVAL_WAIT_MS)
+  })
+  let outcome: 'approved' | 'timed-out' | 'failed'
   try {
-    // The window's service grants this call minutes rather than the transport
-    // default, since it returns only when a person approves in the browser.
-    await app.auth.builder.waitForApproval()
+    outcome = await Promise.race([
+      app.auth.builder.waitForApproval().then(() => 'approved' as const),
+      outOfTime,
+    ])
   } catch {
-    // Running out of time, closing the tab and cancelling all land here, and
-    // they all mean the same thing to whoever is reading the screen. The
-    // cancel is for the transport-timeout arrival: it only destroyed the
-    // renderer's socket, and the daemon-side wait would otherwise keep
-    // polling under whatever pairing is tried next.
+    // A denial, a cancel, or the daemon going away.
+    outcome = 'failed'
+  } finally {
+    clearTimeout(timer)
+  }
+  if (outcome !== 'approved') {
+    // The daemon-side wait keeps polling after the renderer stops listening,
+    // and would otherwise run under whatever pairing is tried next.
     await cancelPairing(app)
-    throw new Error(NOT_APPROVED)
+    throw new Error(outcome === 'timed-out' ? APPROVAL_TIMED_OUT : NOT_APPROVED)
   }
 
   // `reconnecting()` resolves null when the SDK adapter has no such method.
