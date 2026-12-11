@@ -37,6 +37,17 @@ export function loginItemSettingsUrl(): string | null {
   return null
 }
 
+/**
+ * The settings page where a person can keep the app's tray icon in sight.
+ * Windows puts a new app's notification area icon behind the ^ arrow, and
+ * only the person can bring it out, which Windows 11 offers in the system
+ * tray icons section of this page. Null where the app has no page to send
+ * them to.
+ */
+export function iconSettingsUrl(): string | null {
+  return process.platform === 'win32' ? 'ms-settings:taskbar' : null
+}
+
 export function windowChrome(): WindowChrome {
   return process.platform === 'darwin' ? darwinChrome : standardChrome
 }

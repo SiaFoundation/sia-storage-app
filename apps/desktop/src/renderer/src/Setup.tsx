@@ -35,6 +35,10 @@ const LINK =
   'cursor-default border-none bg-transparent p-0 text-[11px] text-secondary underline ' +
   '[font-family:inherit] hover:text-label'
 
+const INLINE_LINK =
+  'cursor-default border-none bg-transparent p-0 text-[length:inherit] text-secondary underline ' +
+  '[font-family:inherit] hover:text-label'
+
 /**
  * How long setup waits for the extension to begin its pass over the folders.
  * The extension retries its folder listing four times, five seconds apart,
@@ -180,6 +184,19 @@ export function Setup({ onDone }: { onDone: () => void }) {
             : failed
               ? 'One step could not finish. The reason is under it.'
               : 'This happens once, and carries on if you close the window.'}
+          {finished && terms.iconSettings ? (
+            <>
+              {' '}
+              <button
+                type="button"
+                className={INLINE_LINK}
+                data-testid="setup-icon-settings"
+                onClick={() => void sia.openIconSettings()}
+              >
+                {terms.iconSettings}
+              </button>
+            </>
+          ) : null}
         </p>
       </div>
 
