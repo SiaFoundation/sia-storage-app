@@ -1,27 +1,35 @@
 {
-  "version": "0.0.3-rc.0",
-  "sinceCandidate": null,
+  "version": "0.0.3-rc.1",
+  "sinceCandidate": {
+    "from": "0.0.3-rc.0",
+    "items": [
+      {
+        "text": "On Windows, the installer and app are now signed by the Sia Foundation.",
+        "platforms": ["windows"]
+      }
+    ]
+  },
   "sinceRelease": {
     "from": "0.0.2",
     "items": [
       {
-        "text": "On Windows, Sia Storage now installs without administrator access, shows your library as a File Explorer folder, and keeps itself up to date.",
+        "text": "On Windows, Sia Storage installs without administrator access, adds your library folder in File Explorer, keeps itself up to date, and is signed by the Sia Foundation.",
         "platforms": ["windows"]
       },
       {
-        "text": "On macOS, signing in, saving files, and status messages are clearer and more reliable when your Mac is offline or reconnecting.",
+        "text": "On macOS, signing in and saving files work more reliably when your Mac starts offline or reconnects later, and connection status is clearer while it retries.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, the Finder folder now recovers on its own after an unexpected restart, and long syncs are less likely to interrupt it.",
+        "text": "On macOS, the Finder folder now recovers on its own after unexpected app restarts and stays more reliable during long syncs.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, repeated saves are batched more smoothly so uploads stay current without sending a flood of intermediate versions.",
+        "text": "On macOS, repeated saves now upload in fewer batches while still keeping the latest changes current and preserving replaced versions in version history.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, file moves, renames, shared links, and version history now preserve the correct versions more reliably across devices.",
+        "text": "On macOS, file moves, renames, shared snapshots, and older versions now keep the expected version across your devices, including better Trash behavior for replaced versions.",
         "platforms": ["macos"]
       }
     ]
