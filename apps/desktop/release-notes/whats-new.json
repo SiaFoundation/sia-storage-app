@@ -4,11 +4,11 @@
     "released": null,
     "items": [
       {
-        "text": "Sia Storage now installs without administrator access on Windows, adds your library folder in File Explorer, and keeps itself up to date.",
+        "text": "Sia Storage now installs without administrator access on Windows, adds your library folder in File Explorer, keeps itself up to date, and is signed by the Sia Foundation.",
         "platforms": ["windows"]
       },
       {
-        "text": "Signing in and saving files are more reliable when your Mac starts without internet or reconnects later.",
+        "text": "Signing in and saving files are more reliable when your Mac starts without internet or reconnects later, with clearer status while it reconnects.",
         "platforms": ["macos"]
       },
       {
