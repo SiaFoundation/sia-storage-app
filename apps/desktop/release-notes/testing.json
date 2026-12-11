@@ -1,11 +1,11 @@
 {
-  "version": "0.0.3-rc.1",
+  "version": "0.0.3-rc.2",
   "sinceCandidate": {
-    "from": "0.0.3-rc.0",
+    "from": "0.0.3-rc.1",
     "items": [
       {
-        "text": "On Windows, the installer and app are now signed by the Sia Foundation.",
-        "platforms": ["windows"]
+        "text": "Updated the light theme so the Sia Storage logo keeps its colours.",
+        "platforms": ["macos", "windows"]
       }
     ]
   },
@@ -13,24 +13,28 @@
     "from": "0.0.2",
     "items": [
       {
-        "text": "On Windows, Sia Storage installs without administrator access, adds your library folder in File Explorer, keeps itself up to date, and is signed by the Sia Foundation.",
+        "text": "On Windows, try a standard install without administrator access and confirm your library appears in File Explorer, auto-updates stay working, and app signing is shown correctly.",
         "platforms": ["windows"]
       },
       {
-        "text": "On macOS, signing in and saving files work more reliably when your Mac starts offline or reconnects later, and connection status is clearer while it retries.",
+        "text": "On macOS, test starting offline, reconnecting, and saving in Finder while disconnected to confirm sign-in and uploads recover cleanly with clearer status.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, the Finder folder now recovers on its own after unexpected app restarts and stays more reliable during long syncs.",
+        "text": "On macOS, verify the Finder folder recovers after an app restart and stays responsive during long syncs.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, repeated saves now upload in fewer batches while still keeping the latest changes current and preserving replaced versions in version history.",
+        "text": "On macOS, repeatedly edit the same file and confirm uploads are batched more smoothly while preserving the newest save and version history.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, file moves, renames, shared snapshots, and older versions now keep the expected version across your devices, including better Trash behavior for replaced versions.",
+        "text": "On macOS, test folder moves, renames, shared links, and restoring older versions to confirm the expected file version is kept across devices.",
         "platforms": ["macos"]
+      },
+      {
+        "text": "Check the light theme to confirm the Sia Storage logo keeps its colours.",
+        "platforms": ["macos", "windows"]
       }
     ]
   }
