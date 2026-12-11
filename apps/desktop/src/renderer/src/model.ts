@@ -359,7 +359,7 @@ export function activityDetail(s: Status): string | null {
     case 'not-connected':
       return s.connectionError
     case 'mount-error':
-      return `${terms.system} could not add the folder`
+      return terms.folderFailed
     case 'mount-absent':
       return `The folder is not in ${terms.fileManager}`
     // The library's count, since every save of one document while full is a
@@ -398,6 +398,7 @@ export function activityHelp(s: Status): string {
     case 'not-connected':
       return `Sia Storage could not connect to ${host}, so nothing is syncing. Open Logs from the More menu for the reason, or quit and reopen the app.`
     case 'mount-error':
+      return terms.folderFailedHelp
     case 'mount-absent':
       return `The Sia Storage folder is not in ${terms.fileManager}. Quit and reopen the app to add it again.`
     case 'uploading':
@@ -549,7 +550,7 @@ function finderStep(s: Status, finderName: string): SetupStep {
         ...step,
         label: `Adding ${finderName} to ${terms.fileManager}`,
         state: 'failed',
-        detail: `The folder could not be registered with ${terms.system}`,
+        detail: terms.folderFailed,
       }
     default:
       return { ...step, label: `Adding ${finderName} to ${terms.fileManager}`, state: 'active' }
