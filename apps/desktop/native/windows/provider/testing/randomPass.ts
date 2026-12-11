@@ -54,7 +54,7 @@ const ROOT = '1'
 const BIN = '2'
 const OUT = '3'
 
-function random(seed: number) {
+export function random(seed: number) {
   let a = seed >>> 0
   const next = () => {
     a = (a + 0x6d2b79f5) >>> 0
