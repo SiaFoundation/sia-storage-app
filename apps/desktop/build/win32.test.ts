@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SquirrelWindowsOptions } from 'electron-winstaller'
@@ -7,6 +7,7 @@ import { windowsIdentity } from './env'
 import {
   makeInstaller,
   peMachine,
+  removeSignature,
   squirrelPackageName,
   squirrelVersion,
   windowsAppIcon,
@@ -28,6 +29,42 @@ function peHeader(machine: number): Uint8Array {
   view.setUint32(0x80, 0x00004550, true)
   view.setUint16(0x84, machine, true)
   return bytes
+}
+
+/**
+ * A 0x400-byte PE32+ image, its optional header at 0x98 with 16 data
+ * directories, and `trailer` appended. With a `certificate` the certificate
+ * table entry, at 0x128, names that range of the result.
+ */
+function pe32Plus(
+  options: {
+    magic?: number
+    trailer?: number
+    certificate?: { offset: number; size: number }
+  } = {},
+): Uint8Array {
+  const bytes = new Uint8Array(0x400 + (options.trailer ?? 0))
+  bytes.set(peHeader(0x8664).subarray(0, 0x88))
+  const view = new DataView(bytes.buffer)
+  view.setUint16(0x98, options.magic ?? 0x20b, true)
+  view.setUint32(0x98 + 108, 16, true)
+  for (let i = 0x200; i < bytes.length; i++) bytes[i] = i & 0xff
+  if (options.certificate) {
+    view.setUint32(0x128, options.certificate.offset, true)
+    view.setUint32(0x12c, options.certificate.size, true)
+  }
+  return bytes
+}
+
+function withFile(bytes: Uint8Array, run: (path: string) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'sia-pe-'))
+  try {
+    const path = join(dir, 'bun.exe')
+    writeFileSync(path, bytes)
+    run(path)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 describe('the Windows build identity', () => {
@@ -249,5 +286,44 @@ describe('the PE machine', () => {
   it('reads anything that is not a PE image as none', () => {
     expect(peMachine(new Uint8Array(0x100))).toBeNull()
     expect(peMachine(new TextEncoder().encode('#!/bin/sh\n'))).toBeNull()
+  })
+})
+
+describe('removing a signature before stamping', () => {
+  it('zeroes the certificate table entry and cuts the file where the table starts', () => {
+    const signed = pe32Plus({ trailer: 0x100, certificate: { offset: 0x400, size: 0x100 } })
+    withFile(signed, (path) => {
+      removeSignature(path)
+      const after = readFileSync(path)
+      expect(after.length).toBe(0x400)
+      expect(after.readBigUInt64LE(0x128)).toBe(0n)
+      const expected = Buffer.from(signed.subarray(0, 0x400))
+      expected.fill(0, 0x128, 0x130)
+      expect(after.equals(expected)).toBe(true)
+    })
+  })
+
+  it('leaves an unsigned file byte for byte', () => {
+    const unsigned = pe32Plus({ trailer: 0x100 })
+    withFile(unsigned, (path) => {
+      removeSignature(path)
+      expect(readFileSync(path).equals(Buffer.from(unsigned))).toBe(true)
+    })
+  })
+
+  it('refuses a certificate table that is not at the end of the file, and changes nothing', () => {
+    const misplaced = pe32Plus({ trailer: 0x180, certificate: { offset: 0x400, size: 0x100 } })
+    withFile(misplaced, (path) => {
+      expect(() => removeSignature(path)).toThrow(/not the end of the file/)
+      expect(readFileSync(path).equals(Buffer.from(misplaced))).toBe(true)
+    })
+  })
+
+  it('refuses a 32-bit PE image rather than read its header as PE32+', () => {
+    withFile(pe32Plus({ magic: 0x10b }), (path) => {
+      expect(() => removeSignature(path)).toThrow(
+        /not a PE32\+ image \(optional header magic 0x10b\)/,
+      )
+    })
   })
 })

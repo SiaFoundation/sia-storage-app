@@ -23,12 +23,15 @@ import {
   closeSync,
   cpSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -171,14 +174,68 @@ export function windowsConfig(identity: WindowsIdentity, daemonBuild: string) {
  */
 export function peMachine(header: Uint8Array): 'x64' | 'arm64' | 'x86' | 'other' | null {
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
-  if (header.byteLength < 0x40 || view.getUint16(0, true) !== 0x5a4d) return null
-  const pe = view.getUint32(0x3c, true)
-  if (pe + 6 > header.byteLength || view.getUint32(pe, true) !== 0x00004550) return null
+  const pe = peOffset(view)
+  if (pe === null) return null
   const machine = view.getUint16(pe + 4, true)
   if (machine === 0x8664) return 'x64'
   if (machine === 0xaa64) return 'arm64'
   if (machine === 0x014c) return 'x86'
   return 'other'
+}
+
+/** Where the DOS header says the PE signature is, or null when the bytes are not a PE image. */
+function peOffset(view: DataView): number | null {
+  if (view.byteLength < 0x40 || view.getUint16(0, true) !== 0x5a4d) return null
+  const pe = view.getUint32(0x3c, true)
+  if (pe + 6 > view.byteLength || view.getUint32(pe, true) !== 0x00004550) return null
+  return pe
+}
+
+/**
+ * Removes a PE32+ executable's Authenticode signature, and leaves an unsigned
+ * one as it is. bun.exe ships signed by its maker, and rcedit, rewriting the
+ * resources, drops the signature's bytes from the end of the file but keeps
+ * the certificate table entry pointing at them, past the new end. A signer
+ * then refuses the stamped file with 0x800700C1, ERROR_BAD_EXE_FORMAT. The
+ * certificate table is the optional header's data directory 4, the one entry
+ * whose first field is a file offset rather than an RVA, and it sits at the
+ * end of the file, so removing it is zeroing the entry and cutting the file at
+ * that offset, as `signtool remove /s` does.
+ */
+export function removeSignature(path: string): void {
+  const header = new Uint8Array(4096)
+  const fd = openSync(path, 'r+')
+  try {
+    const read = readSync(fd, header, 0, header.length, 0)
+    const view = new DataView(header.buffer, 0, read)
+    const pe = peOffset(view)
+    // The optional header follows the 4-byte signature and the 20-byte COFF header.
+    const optional = pe === null ? null : pe + 24
+    if (optional === null || optional + 2 > read) throw new Error(`${path} is not a PE image`)
+    const magic = view.getUint16(optional, true)
+    if (magic !== 0x20b) {
+      throw new Error(
+        `${path} is not a PE32+ image (optional header magic 0x${magic.toString(16)})`,
+      )
+    }
+    // PE32+ keeps NumberOfRvaAndSizes at 108 and the data directories from 112, 8 bytes each.
+    const entry = optional + 112 + 4 * 8
+    if (entry + 8 > read) throw new Error(`${path} has a PE header cut short`)
+    if (view.getUint32(optional + 108, true) <= 4) return
+    const offset = view.getUint32(entry, true)
+    const size = view.getUint32(entry + 4, true)
+    if (offset === 0 && size === 0) return
+    const length = fstatSync(fd).size
+    if (offset + size !== length) {
+      throw new Error(
+        `${path} has its certificate table at ${offset}, ${size} bytes long, which is not the end of the file at ${length}`,
+      )
+    }
+    writeSync(fd, new Uint8Array(8), 0, 8, entry)
+    ftruncateSync(fd, offset)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function assertX64(path: string): void {
@@ -422,7 +479,9 @@ async function buildProvider(resources: string): Promise<void> {
  * Writes the icon and the version resource Windows shows for an executable:
  * File Explorer's Details tab, Task Manager's process names and the
  * notification settings all read `FileDescription`, which is otherwise
- * "Electron" or "Bun". rcedit is vendored by electron-winstaller.
+ * "Electron" or "Bun". rcedit is vendored by electron-winstaller. Before it
+ * runs, `removeSignature` takes off any signature the executable came with,
+ * which rcedit would leave broken and the build's signer would then refuse.
  */
 async function stamp(
   executable: string,
@@ -453,6 +512,7 @@ async function stamp(
     values.productVersion,
     ...Object.entries(strings).flatMap(([key, value]) => ['--set-version-string', key, value]),
   ]
+  removeSignature(executable)
   await $`${rcedit} ${args}`
 }
 
