@@ -12,7 +12,7 @@ import { Daemon } from './daemon'
 import { log } from './log'
 import type { LoginItem } from './loginItem'
 import { showMoreMenu } from './menu'
-import type { PlatformIntegration } from './platform'
+import { iconSettingsUrl, type PlatformIntegration } from './platform'
 import { revealFile } from './reveal'
 import { call } from './rpc'
 import { takeShareRequest } from './share'
@@ -89,6 +89,15 @@ export function registerBridge(
   ipcMain.handle('open:mount', async () => {
     const path = platform.mountPath()
     if (path) await openPath(path)
+  })
+  // The main process picks the URL rather than taking one from the renderer,
+  // since `openExternal` hands any scheme to whatever claims it.
+  ipcMain.handle('open:iconSettings', async () => {
+    const url = iconSettingsUrl()
+    if (!url) return
+    await shell
+      .openExternal(url)
+      .catch((e) => log.error('shell', 'icon_settings_not_opened', { error: e as Error }))
   })
   ipcMain.handle('icon:type', (_event, extension: unknown) =>
     typeof extension === 'string' ? typeIcon(extension.toLowerCase()) : null,

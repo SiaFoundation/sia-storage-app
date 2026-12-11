@@ -10,6 +10,13 @@ describe('platform terms', () => {
 
   it('gives the Mac no hint, since its menu bar shows the icon', () => {
     expect(platformTerms('darwin').iconHint).toBeUndefined()
+    expect(platformTerms('darwin').iconSettings).toBeUndefined()
+  })
+
+  it('names the Windows setting that brings the icon out from behind the ^ arrow', () => {
+    const terms = platformTerms('win32')
+    expect(terms.iconHint).toContain('taskbar settings')
+    expect(terms.iconSettings).toBe('Open taskbar settings')
   })
 
   it("names each system's own settings page for login items", () => {

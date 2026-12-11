@@ -32,6 +32,8 @@ export type PlatformTerms = {
   folderFailed: string
   /** What the status tooltip says about that failure, and what to do. */
   folderFailedHelp: string
+  /** The setup view's button to the system's setting that keeps the icon in sight, where it has one. */
+  iconSettings?: string
   /** What the Open at login switch says when the system refused to add the app. */
   loginItemRefused: string
   /** What the switch says of a login item the user turned off in the system's settings. */
@@ -82,10 +84,12 @@ const WIN32: PlatformTerms = {
   computer: 'PC',
   fileManager: 'File Explorer',
   iconArea: 'notification area',
-  iconHint: 'If the icon is not in sight, select the ^ arrow near the clock.',
   folderFailed: 'Sia Storage could not connect the folder',
   folderFailedHelp:
     'Sia Storage could not connect its folder in File Explorer. Open Logs from the More menu for the reason, or quit and reopen the app.',
+  iconHint:
+    'If the icon is not in sight, select the ^ arrow near the clock, or turn it on in taskbar settings.',
+  iconSettings: 'Open taskbar settings',
   loginItemRefused: 'Windows did not add the app to its startup apps.',
   loginItemTurnedOff: 'Turned off in Settings, under Apps > Startup.',
   removeDownload: 'Free up space',

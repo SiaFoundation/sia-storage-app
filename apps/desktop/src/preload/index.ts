@@ -57,6 +57,8 @@ const api = {
   appInfo: () => ipcRenderer.invoke('app:info'),
 
   openMount: () => ipcRenderer.invoke('open:mount'),
+  /** Opens the system's settings page for keeping the tray icon in sight, where it has one. */
+  openIconSettings: () => ipcRenderer.invoke('open:iconSettings'),
   /** Selects a library file in its Finder window, by id. */
   revealFile: (fileId: string) => ipcRenderer.invoke('open:reveal', fileId),
   /** The icon macOS draws for files with this extension, as a data URL. */
