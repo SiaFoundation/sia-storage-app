@@ -676,7 +676,7 @@
             ]
           },
           {
-            "sql": "SELECT id, name, coalesce(trashedFrom, '') AS fromPath, trashedAt, updatedAt, stackId FROM files WHERE id IN (?, …) AND kind = 'file' AND trashedAt IS NOT NULL AND deletedAt IS NULL",
+            "sql": "SELECT id, name, coalesce(trashedFrom, '') AS fromPath, trashedAt, trashedFolder, updatedAt, stackId FROM files WHERE id IN (?, …) AND kind = 'file' AND trashedAt IS NOT NULL AND deletedAt IS NULL",
             "plan": [
               "SEARCH files USING INDEX idx_files_trashed_versions (trashedAt>?)"
             ]
@@ -698,6 +698,54 @@
             "sql": "SELECT id, name, directoryId, stackId, updatedAt, current FROM files INDEXED BY idx_files_stackId WHERE stackId IN (?, …) AND kind = 'file' AND trashedAt IS NULL AND deletedAt IS NULL",
             "plan": [
               "SEARCH files USING INDEX idx_files_stackId (stackId=?)"
+            ]
+          }
+        ]
+      },
+      "applyPathChangesToArrivals:100k(1k files)": {
+        "reads": 3,
+        "writes": 0,
+        "execs": 0,
+        "result": "count: 0",
+        "plans": [
+          {
+            "sql": "SELECT 1 FROM path_changes WHERE at >= ? LIMIT 1",
+            "plan": [
+              "SEARCH path_changes USING COVERING INDEX idx_path_changes_at (at>?)"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.updatedAt, f.name, f.directoryId, coalesce(d.path, '') AS dir, (SELECT max(CASE WHEN o.restampedTo = o.updatedAt THEN o.restampedFrom ELSE o.updatedAt END) FROM files o WHERE o.name = f.name AND o.directoryId IS f.directoryId AND o.kind = 'file' AND o.trashedAt IS NULL AND o.deletedAt IS NULL AND (o.id = f.id OR o.addedElsewhereAt IS NOT NULL)) AS newest FROM json_each(?) j CROSS JOIN files f ON f.id = j.value LEFT JOIN directories d ON d.id = f.directoryId WHERE f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.restampedTo IS NOT f.updatedAt ORDER BY f.updatedAt DESC, f.id DESC",
+            "plan": [
+              "SCAN j VIRTUAL TABLE INDEX 1:",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
+              "SEARCH d USING INDEX sqlite_autoindex_directories_1 (id=?) LEFT-JOIN",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH o USING INDEX idx_files_version_group (name=? AND directoryId=?)",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          },
+          {
+            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "plan": [
+              "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
+              "LIST SUBQUERY 1",
+              "SCAN json_each VIRTUAL TABLE INDEX 1:",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          }
+        ]
+      },
+      "applyPathChangesToArrivals:none(1k files)": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "count: 0",
+        "plans": [
+          {
+            "sql": "SELECT 1 FROM path_changes WHERE at >= ? LIMIT 1",
+            "plan": [
+              "SEARCH path_changes USING COVERING INDEX idx_path_changes_at (at>?)"
             ]
           }
         ]
@@ -994,6 +1042,104 @@
             "sql": "SELECT id, name, directoryId, stackId, updatedAt, current FROM files INDEXED BY idx_files_stackId WHERE stackId IN (?, …) AND kind = 'file' AND trashedAt IS NULL AND deletedAt IS NULL",
             "plan": [
               "SEARCH files USING INDEX idx_files_stackId (stackId=?)"
+            ]
+          }
+        ]
+      },
+      "applyPathChangesToArrivals:100k": {
+        "reads": 6,
+        "writes": 2,
+        "execs": 0,
+        "result": "count: 2",
+        "plans": [
+          {
+            "sql": "SELECT 1 FROM path_changes WHERE at >= ? LIMIT 1",
+            "plan": [
+              "SEARCH path_changes USING COVERING INDEX idx_path_changes_at (at>?)"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.updatedAt, f.name, f.directoryId, coalesce(d.path, '') AS dir, (SELECT max(CASE WHEN o.restampedTo = o.updatedAt THEN o.restampedFrom ELSE o.updatedAt END) FROM files o WHERE o.name = f.name AND o.directoryId IS f.directoryId AND o.kind = 'file' AND o.trashedAt IS NULL AND o.deletedAt IS NULL AND (o.id = f.id OR o.addedElsewhereAt IS NOT NULL)) AS newest FROM json_each(?) j CROSS JOIN files f ON f.id = j.value LEFT JOIN directories d ON d.id = f.directoryId WHERE f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.restampedTo IS NOT f.updatedAt ORDER BY f.updatedAt DESC, f.id DESC",
+            "plan": [
+              "SCAN j VIRTUAL TABLE INDEX 1:",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
+              "SEARCH d USING INDEX sqlite_autoindex_directories_1 (id=?) LEFT-JOIN",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH o USING INDEX idx_files_version_group (name=? AND directoryId=?)",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          },
+          {
+            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "plan": [
+              "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
+              "LIST SUBQUERY 1",
+              "SCAN json_each VIRTUAL TABLE INDEX 1:",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          },
+          {
+            "sql": "SELECT id, path FROM directories WHERE path IN (?)",
+            "plan": [
+              "SEARCH directories USING INDEX sqlite_autoindex_directories_2 (path=?)"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
+            "plan": [
+              "SEARCH f USING INDEX idx_files_version_group (name=? AND directoryId=?)",
+              "LIST SUBQUERY 1",
+              "SCAN json_each VIRTUAL TABLE INDEX 1:",
+              "CREATE BLOOM FILTER"
+            ]
+          }
+        ]
+      },
+      "applyPathChangesToArrivals:100k(folder of files)": {
+        "reads": 505,
+        "writes": 501,
+        "execs": 0,
+        "result": "count: 1000",
+        "plans": [
+          {
+            "sql": "SELECT 1 FROM path_changes WHERE at >= ? LIMIT 1",
+            "plan": [
+              "SEARCH path_changes USING COVERING INDEX idx_path_changes_at (at>?)"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.updatedAt, f.name, f.directoryId, coalesce(d.path, '') AS dir, (SELECT max(CASE WHEN o.restampedTo = o.updatedAt THEN o.restampedFrom ELSE o.updatedAt END) FROM files o WHERE o.name = f.name AND o.directoryId IS f.directoryId AND o.kind = 'file' AND o.trashedAt IS NULL AND o.deletedAt IS NULL AND (o.id = f.id OR o.addedElsewhereAt IS NOT NULL)) AS newest FROM json_each(?) j CROSS JOIN files f ON f.id = j.value LEFT JOIN directories d ON d.id = f.directoryId WHERE f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.restampedTo IS NOT f.updatedAt ORDER BY f.updatedAt DESC, f.id DESC",
+            "plan": [
+              "SCAN j VIRTUAL TABLE INDEX 1:",
+              "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)",
+              "SEARCH d USING INDEX sqlite_autoindex_directories_1 (id=?) LEFT-JOIN",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH o USING INDEX idx_files_version_group (name=? AND directoryId=?)",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          },
+          {
+            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "plan": [
+              "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
+              "LIST SUBQUERY 1",
+              "SCAN json_each VIRTUAL TABLE INDEX 1:",
+              "USE TEMP B-TREE FOR ORDER BY"
+            ]
+          },
+          {
+            "sql": "SELECT id, path FROM directories WHERE path IN (?)",
+            "plan": [
+              "SEARCH directories USING INDEX sqlite_autoindex_directories_2 (path=?)"
+            ]
+          },
+          {
+            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
+            "plan": [
+              "SEARCH f USING INDEX idx_files_version_group (name=? AND directoryId=?)",
+              "LIST SUBQUERY 1",
+              "SCAN json_each VIRTUAL TABLE INDEX 1:",
+              "CREATE BLOOM FILTER"
             ]
           }
         ]

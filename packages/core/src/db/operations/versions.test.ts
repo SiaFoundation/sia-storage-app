@@ -4,12 +4,11 @@ import {
   deleteManyFilesByIds,
   insertFile,
   insertManyFiles,
-  moveAllFileVersions,
   moveFilesAllVersions,
   queryFileByName,
   queryFileVersions,
   recalculateCurrentForGroup,
-  renameAllFileVersions,
+  relocateAllFileVersions,
   tombstoneAllFileVersions,
   trashAllFileVersions,
 } from './files'
@@ -232,7 +231,7 @@ describe('rename-all with staggered timestamps', () => {
     await createFile('v2', { name: 'foo.txt', updatedAt: base + 100 })
     await createFile('v3', { name: 'foo.txt', updatedAt: base + 200 })
 
-    await renameAllFileVersions(db(), 'foo.txt', null, 'bar.txt')
+    await relocateAllFileVersions(db(), 'foo.txt', null, { name: 'bar.txt', directoryId: null })
 
     const versions = await queryFileVersions(db(), 'bar.txt', null)
     expect(versions).toHaveLength(3)
@@ -248,7 +247,7 @@ describe('rename-all with staggered timestamps', () => {
     await createFile('v1', { name: 'old.txt', updatedAt: base })
     await createFile('v2', { name: 'old.txt', updatedAt: base + 100 })
 
-    await renameAllFileVersions(db(), 'old.txt', null, 'new.txt')
+    await relocateAllFileVersions(db(), 'old.txt', null, { name: 'new.txt', directoryId: null })
 
     const versions = await queryFileVersions(db(), 'new.txt', null)
     for (const v of versions) {
@@ -272,7 +271,10 @@ describe('move-all with staggered timestamps', () => {
       updatedAt: base + 100,
     })
 
-    const ids = await moveAllFileVersions(db(), 'file.txt', 'dir-a', 'dir-b')
+    const ids = await relocateAllFileVersions(db(), 'file.txt', 'dir-a', {
+      name: 'file.txt',
+      directoryId: 'dir-b',
+    })
     expect(ids).toHaveLength(2)
 
     const versions = await queryFileVersions(db(), 'file.txt', 'dir-b')
@@ -316,7 +318,10 @@ describe('move-all with staggered timestamps', () => {
     })
 
     // Move A's versions into dir-b (where B's versions already exist)
-    const ids = await moveAllFileVersions(db(), 'report.txt', 'dir-a', 'dir-b')
+    const ids = await relocateAllFileVersions(db(), 'report.txt', 'dir-a', {
+      name: 'report.txt',
+      directoryId: 'dir-b',
+    })
     expect(ids).toHaveLength(3)
 
     // dir-b now has all 6 versions merged
@@ -353,7 +358,10 @@ describe('move-all with staggered timestamps', () => {
     expect(dirsBefore.find((d) => d.path === 'Source')!.fileCount).toBe(1)
     expect(dirsBefore.find((d) => d.path === 'Dest')!.fileCount).toBe(0)
 
-    await moveAllFileVersions(db(), 'photo.jpg', 'dir-a', 'dir-b')
+    await relocateAllFileVersions(db(), 'photo.jpg', 'dir-a', {
+      name: 'photo.jpg',
+      directoryId: 'dir-b',
+    })
 
     const dirsAfter = await queryAllDirectoriesWithCounts(db())
     expect(dirsAfter.find((d) => d.path === 'Source')!.fileCount).toBe(0)
@@ -412,7 +420,10 @@ describe('move-all with staggered timestamps', () => {
     })
 
     // Rename old.txt → new.txt within dir-1 (merges with existing new.txt)
-    await renameAllFileVersions(db(), 'old.txt', 'dir-1', 'new.txt')
+    await relocateAllFileVersions(db(), 'old.txt', 'dir-1', {
+      name: 'new.txt',
+      directoryId: 'dir-1',
+    })
 
     const versions = await queryFileVersions(db(), 'new.txt', 'dir-1')
     expect(versions).toHaveLength(3)
@@ -553,7 +564,7 @@ describe('rename merge', () => {
     await createFile('a1', { name: 'foo.txt', updatedAt: base })
     await createFile('b1', { name: 'bar.txt', updatedAt: base + 50 })
 
-    await renameAllFileVersions(db(), 'bar.txt', null, 'foo.txt')
+    await relocateAllFileVersions(db(), 'bar.txt', null, { name: 'foo.txt', directoryId: null })
 
     const versions = await queryFileVersions(db(), 'foo.txt', null)
     expect(versions).toHaveLength(2)
@@ -573,7 +584,7 @@ describe('rename merge', () => {
     await createFile('b1', { name: 'bar.txt', updatedAt: base + 50 })
     await createFile('b2', { name: 'bar.txt', updatedAt: base + 150 })
 
-    await renameAllFileVersions(db(), 'bar.txt', null, 'foo.txt')
+    await relocateAllFileVersions(db(), 'bar.txt', null, { name: 'foo.txt', directoryId: null })
 
     const versions = await queryFileVersions(db(), 'foo.txt', null)
     expect(versions).toHaveLength(5)
@@ -853,7 +864,7 @@ describe('move to folder and back moves all versions', () => {
     expect(await queryLibraryFileCount(db())).toBe(2)
 
     // Move Folder1's "a.txt" (both versions) to Folder2 → merge into 4 versions
-    await moveAllFileVersions(db(), 'a.txt', 'dir-1', 'dir-2')
+    await relocateAllFileVersions(db(), 'a.txt', 'dir-1', { name: 'a.txt', directoryId: 'dir-2' })
 
     expect(await queryDirectoryFileCount(db(), 'dir-1')).toBe(0)
     expect(await queryDirectoryFileCount(db(), 'dir-2')).toBe(1)
@@ -865,7 +876,7 @@ describe('move to folder and back moves all versions', () => {
     expect(merged[0].id).toBe('f1-v2')
 
     // Move ALL 4 versions back to Folder1
-    await moveAllFileVersions(db(), 'a.txt', 'dir-2', 'dir-1')
+    await relocateAllFileVersions(db(), 'a.txt', 'dir-2', { name: 'a.txt', directoryId: 'dir-1' })
 
     expect(await queryDirectoryFileCount(db(), 'dir-1')).toBe(1)
     expect(await queryDirectoryFileCount(db(), 'dir-2')).toBe(0)
@@ -903,7 +914,7 @@ describe('rename updates nameSortKey for natural sort', () => {
     await createFile('f1', { name: 'a1.txt', updatedAt: base })
     await createFile('f2', { name: 'b2.txt', updatedAt: base + 100 })
 
-    await renameAllFileVersions(db(), 'a1.txt', null, 'b10.txt')
+    await relocateAllFileVersions(db(), 'a1.txt', null, { name: 'b10.txt', directoryId: null })
 
     const ids = await querySortedFileIds(db(), { sortBy: 'NAME', sortDir: 'ASC' }, 10, 0)
     // b2 should come before b10 in natural sort

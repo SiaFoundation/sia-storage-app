@@ -5,9 +5,11 @@ import type { RestoredFile } from '../../types/files'
 import { processInBatches, transaction } from '../sql'
 import { deleteEmptyDirectories, getOrCreateDirectoryAtPath } from './directories'
 import { queryDirectoryIdsForFiles, recalculateCurrentForGroups } from './files'
+import { recordFolderRestores } from './pathChanges'
 import { flagObjectsForFiles } from './localObjects'
 import { queryProviderItem } from './providerChanges'
 import { takeTrashedFilesOffLinks } from './shareLinks'
+import { restampTo } from './versionStamps'
 
 /** Ids per statement when deleting in bulk, as the hourly purge does. */
 const TOMBSTONE_BATCH = 500
@@ -76,19 +78,22 @@ async function newestFirst(
  * name and folder decides which version is current, so one shared value
  * would leave the order to the ids. One statement for every row: the ids go
  * in as a JSON array and each row's place in it is its offset from `base`.
+ * `folderChange` keeps each row's stamp from before, as `restampTo` does.
  */
 async function stampInOrder(
   tx: DatabaseAdapter,
   rows: { id: string }[],
   base: number,
   set?: { sql: string; values: SQLParam[] },
+  folderChange = false,
 ): Promise<void> {
   if (rows.length === 0) return
-  const assignments = set ? `${set.sql}, updatedAt = ? - j.key` : 'updatedAt = ? - j.key'
+  const stamp = folderChange ? restampTo('? - j.key') : 'updatedAt = ? - j.key'
   await tx.runAsync(
-    `UPDATE files SET ${assignments} FROM json_each(?) j WHERE files.id = j.value`,
+    `UPDATE files SET ${set ? `${set.sql}, ${stamp}` : stamp}
+     FROM json_each(?) j WHERE files.id = j.value`,
     ...(set?.values ?? []),
-    base,
+    ...(folderChange ? [base, base] : [base]),
     JSON.stringify(rows.map((r) => r.id)),
   )
 }
@@ -110,6 +115,9 @@ async function stampInOrder(
  * row with the later `updatedAt`, so such a trash reaches the devices still
  * holding the row as it was, and loses to a restore or any other edit made
  * on another device since, which is stamped with the time it was made.
+ *
+ * `skipCurrentRecalc` leaves the version stacks the files leave for the
+ * caller to recalculate, as a batch that trashes many files does once.
  */
 export async function trashFilesAndThumbnails(
   db: DatabaseAdapter,
@@ -120,6 +128,7 @@ export async function trashFilesAndThumbnails(
     base?: number
     keepFolders?: boolean
     aboveOwn?: boolean
+    skipCurrentRecalc?: boolean
   } = {},
 ): Promise<void> {
   if (fileIds.length === 0) return
@@ -148,7 +157,7 @@ export async function trashFilesAndThumbnails(
       // Above every row's own clock, not only the wall clock: a row can carry
       // another device's later clock, and a lower stamp would lose the sync race.
       const base = opts.base ?? Math.max(now, (rows[0]?.updatedAt ?? 0) + rows.length)
-      await stampInOrder(tx, rows, base, set)
+      await stampInOrder(tx, rows, base, set, opts.folder !== undefined)
     }
     // Stamped with the time even for `aboveOwn`, since a thumbnail's trash
     // never leaves this device: its metadata carries no trashedAt and its
@@ -161,16 +170,33 @@ export async function trashFilesAndThumbnails(
     )
     await flagObjectsForFiles(tx, fileIds)
     await takeTrashedFilesOffLinks(tx, fileIds)
-    await recalculateCurrentForGroups(tx, groups)
+    if (!opts.skipCurrentRecalc) await recalculateCurrentForGroups(tx, groups)
     if (!opts.keepFolders) await deleteEmptyDirectories(tx, folders)
   })
 }
 
+/** A name's part before its extension, and the extension with its dot. */
+function stemAndExt(name: string): [string, string] {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
+}
+
 /** The name with ` (restored)` or ` (restored n)` before its extension. */
 function restoredName(name: string, n: number): string {
-  const dot = name.lastIndexOf('.')
-  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
+  const [stem, ext] = stemAndExt(name)
   return `${stem} (restored${n > 1 ? ` ${n}` : ''})${ext}`
+}
+
+/** Whether `name` is one a restore gives a file trashed as `original`: that name, or a `restoredName` of it. */
+export function isRestoredNameOf(name: string, original: string): boolean {
+  if (name === original) return true
+  const [stem, ext] = stemAndExt(original)
+  const [head, tail] = [`${stem} (restored`, `)${ext}`]
+  // A name shorter than both ends together has them overlapping, and is neither.
+  if (name.length < head.length + tail.length) return false
+  if (!name.startsWith(head) || !name.endsWith(tail)) return false
+  const n = name.slice(head.length, name.length - tail.length)
+  return n === '' || /^ ([2-9]|[1-9]\d+)$/.test(n)
 }
 
 /**
@@ -356,6 +382,7 @@ export async function restoreFilesAndThumbnails(
       name: string
       fromPath: string
       trashedAt: number
+      trashedFolder: string | null
       updatedAt: number
       stackId: string
     }
@@ -365,7 +392,7 @@ export async function restoreFilesAndThumbnails(
     for (const batch of batches(fileIds)) {
       trashed.push(
         ...(await tx.getAllAsync<TrashedRow>(
-          `SELECT id, name, ${TRASHED_FROM} AS fromPath, trashedAt, updatedAt, stackId
+          `SELECT id, name, ${TRASHED_FROM} AS fromPath, trashedAt, trashedFolder, updatedAt, stackId
            FROM files WHERE id IN (${batch.map(() => '?').join(',')}) AND ${TRASHED_FILES}`,
           ...batch,
         )),
@@ -495,6 +522,16 @@ export async function restoreFilesAndThumbnails(
       )
       await flagObjectsForFiles(tx, batch)
     }
+    // The folder is back, so a file another device put in it before its
+    // delete, arriving later, stays in it.
+    await recordFolderRestores(
+      tx,
+      trashed.flatMap((r) =>
+        r.trashedFolder === null
+          ? []
+          : [{ path: r.trashedFolder, at: r.trashedAt, restoredAt: now }],
+      ),
+    )
     await recalculateCurrentForGroups(tx, groups)
     return restored
   })

@@ -5,7 +5,7 @@ import { createBetterSqlite3Database } from '@siastorage/node-adapters/database'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { generateDataset, LIBRARY_SAMPLES, librarySampleFileId } from './dataset'
+import { generateDataset, LIBRARY_SAMPLES, librarySampleFileId, seedPathChanges } from './dataset'
 import { generateImportsDataset, IMPORTS_PROFILES, seedLibraryFiles } from './importsDataset'
 import { buildImportQuerySpecs } from './importsQueries'
 import { type InstrumentedDatabase, instrumentDatabase } from './instrument'
@@ -57,6 +57,7 @@ async function openDatabase(prefix: string) {
 async function librarySuite(options: SuiteOptions): Promise<Suite> {
   const { raw, db, close } = await openDatabase('sia-bench-library-')
   const dataset = await generateDataset(raw, { scale: options.scale })
+  const arriving = await seedPathChanges(raw)
   await raw.execAsync('ANALYZE')
   await raw.execAsync('PRAGMA optimize')
 
@@ -64,7 +65,7 @@ async function librarySuite(options: SuiteOptions): Promise<Suite> {
   const { sampleDirId, sampleTagId } = LIBRARY_SAMPLES
   const specs = [
     ...buildQuerySpecs(app, sampleDirId, sampleTagId, librarySampleFileId(dataset)),
-    ...buildWriteQuerySpecs(db, sampleDirId),
+    ...buildWriteQuerySpecs(db, sampleDirId, arriving),
   ]
   return { name: 'library', dataset, db, specs, close }
 }

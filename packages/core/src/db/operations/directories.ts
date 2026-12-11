@@ -5,6 +5,7 @@ import { uniqueId } from '../../lib/uniqueId'
 import type { FileRecord, FileRecordRow } from '../../types/files'
 import * as sql from '../sql'
 import { FILE_ROW_COLUMNS_F, recalculateCurrentForGroup, transformRow } from './files'
+import { recordPathChanges } from './pathChanges'
 import { buildRecordFilter } from './library'
 import { flagObjectsForFiles, queryObjectRefsForFile } from './localObjects'
 import { trashFilesAndThumbnails } from './trash'
@@ -714,6 +715,7 @@ export async function deleteDirectoryAndTrashFiles(
       base -= batch.length
     }
 
+    await recordPathChanges(tx, [{ path: dir.path, toPath: null, at: trashedAt }])
     await tx.runAsync(
       `DELETE FROM directories WHERE path = ? OR path LIKE ? || '/%' ESCAPE '\\'`,
       dir.path,
@@ -983,9 +985,18 @@ async function rebaseDirectoryTree(
     )
   }
 
-  await stampEditedRows(tx, {
-    from: `FROM directories d CROSS JOIN files f ON f.directoryId = d.id
+  // One reading of the clock for the record and the stamps, so a file the
+  // move stamped from the clock carries exactly the recorded time.
+  const now = Date.now()
+  await recordPathChanges(tx, [{ path: oldPath, toPath: newPath, at: now }])
+  await stampEditedRows(
+    tx,
+    {
+      from: `FROM directories d CROSS JOIN files f ON f.directoryId = d.id
            WHERE d.path = ? OR d.path LIKE ? || '/%' ESCAPE '\\'`,
-    params: [newPath, newEscaped],
-  })
+      params: [newPath, newEscaped],
+    },
+    now,
+    { folderChange: true },
+  )
 }

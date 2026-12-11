@@ -37,6 +37,28 @@ export const editedByTag = (tagId: string): EditedRows => ({
   params: [tagId],
 })
 
+/*
+ * A folder's move or delete stamps every file in the folder with the time of
+ * the change, which keeps a file's versions in order and loses when each was
+ * saved. `restampTo` sets a row's updatedAt as such a change does and keeps
+ * the stamp the row had before in restampedFrom. `savedStamp` reads that
+ * stamp back, and is the row's own updatedAt once anything else has stamped
+ * it. A row stamped by a second change keeps the stamp from before the first.
+ * A version that arrives after such a change and is placed among the ones it
+ * stamped, and one moved up to make room for it, are stamped the same way
+ * (`pathChanges.ts`). SQLite reads every right-hand side from the row before
+ * the update.
+ */
+
+/** SET clauses giving a row the updatedAt `value`, a SQL expression, as a folder change does. */
+export const restampTo = (value: string) =>
+  `restampedFrom = CASE WHEN restampedTo = updatedAt THEN restampedFrom ELSE updatedAt END,
+   updatedAt = ${value}, restampedTo = ${value}`
+
+/** The updatedAt the row `f` had before `restampTo` stamped it, as a SQL expression. */
+export const savedStamp = (f: string) =>
+  `CASE WHEN ${f}.restampedTo = ${f}.updatedAt THEN ${f}.restampedFrom ELSE ${f}.updatedAt END`
+
 type Row = { id: string; updatedAt: number }
 type Stamp = { id: string; u: number }
 
@@ -121,9 +143,14 @@ function byGroup(rows: (Row & { k: number })[]): Row[][] {
  * file's versions in order, and flags the objects of each stamped row so
  * sync-up pushes it. Tombstoned rows and thumbnails belong to no group and
  * take one past their own stamp or the wall clock, whichever is later.
+ * `folderChange` keeps each row's stamp from before, as `restampTo` does.
  */
-export async function stampEditedRows(db: DatabaseAdapter, source: EditedRows): Promise<void> {
-  const now = Date.now()
+export async function stampEditedRows(
+  db: DatabaseAdapter,
+  source: EditedRows,
+  now = Date.now(),
+  opts: { folderChange?: boolean } = {},
+): Promise<void> {
   const touched = await db.getAllAsync<{
     id: string
     updatedAt: number
@@ -171,8 +198,9 @@ export async function stampEditedRows(db: DatabaseAdapter, source: EditedRows): 
   }
 
   const json = JSON.stringify(stamps)
+  const U = `json_extract(j.value, '$.u')`
   await db.runAsync(
-    `UPDATE files SET updatedAt = json_extract(j.value, '$.u')
+    `UPDATE files SET ${opts.folderChange ? restampTo(U) : `updatedAt = ${U}`}
      FROM json_each(?) j WHERE files.id = json_extract(j.value, '$.id')`,
     json,
   )

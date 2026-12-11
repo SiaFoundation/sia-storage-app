@@ -1605,74 +1605,60 @@ export async function queryCurrentVersionOfStack(
 }
 
 /**
- * Renames all versions of a file (all records sharing the same name and
- * directory). Stamps staggered, strictly descending updatedAt values from a
- * base above every version's own clock, so ordering is preserved and no row's
- * clock moves backwards. This bumps all timestamps, triggering sync-up.
+ * Gives every version of a file, newest first, the name and folder `to`, and
+ * staggered, strictly descending updatedAt values that start no lower than
+ * `at` and keep each version above its own stamp, so ordering is preserved
+ * and no row's clock moves backwards. Flags the versions for sync-up. The
+ * caller recalculates the stack's current row.
  */
-export async function renameAllFileVersions(
+async function writeRelocation(
+  tx: DatabaseAdapter,
+  versions: { id: string; updatedAt: number }[],
+  to: { name: string; directoryId: string | null },
+  at: number,
+): Promise<void> {
+  // Version i takes base - i, so base clears each version's stamp plus its
+  // place and goes no higher.
+  let base = at
+  for (let i = 0; i < versions.length; i++) {
+    base = Math.max(base, versions[i].updatedAt + i + 1)
+  }
+  await tx.runAsync(
+    `UPDATE files SET name = ?, nameSortKey = ?, directoryId = ?, updatedAt = ? - j.key
+     FROM json_each(?) j WHERE files.id = j.value`,
+    to.name,
+    naturalSortKey(to.name),
+    to.directoryId,
+    base,
+    JSON.stringify(versions.map((v) => v.id)),
+  )
+  await flagObjectsForFiles(
+    tx,
+    versions.map((v) => v.id),
+  )
+}
+
+/**
+ * Renames and moves all versions of a file (all records sharing its name and
+ * folder) in one write, and returns their ids. Stamped as `writeRelocation`
+ * stamps them, from the wall clock. Rows can carry a future stamp (sync-down
+ * stores the other device's clock, a provider write bumps past it), and a raw
+ * now would move such a row backwards and lose the sync race to the state it
+ * replaced.
+ */
+export async function relocateAllFileVersions(
   db: DatabaseAdapter,
   currentName: string,
   directoryId: string | null,
-  newName: string,
+  to: { name: string; directoryId: string | null },
 ): Promise<string[]> {
   return sql.transaction(db, async (tx) => {
     const versions = await queryFileVersions(tx, currentName, directoryId)
     if (versions.length === 0) return []
-    // Above every version's own clock, not the wall clock: rows can carry a
-    // future stamp (sync-down stores the other device's clock, a provider write
-    // bumps past it), and a raw now would move such a row backwards and lose
-    // the sync race to the state it replaced. versions[0] is the newest, and
-    // + length keeps every staggered stamp above every old one.
-    const base = Math.max(Date.now(), versions[0].updatedAt + versions.length)
-    for (let i = 0; i < versions.length; i++) {
-      await tx.runAsync(
-        'UPDATE files SET name = ?, nameSortKey = ?, updatedAt = ? WHERE id = ?',
-        newName,
-        naturalSortKey(newName),
-        base - i,
-        versions[i].id,
-      )
-    }
-    await flagObjectsForFiles(
-      tx,
-      versions.map((v) => v.id),
-    )
-    // The new name may already hold a file in this folder, and until this runs
+    await writeRelocation(tx, versions, to, Date.now())
+    // The new name may already hold a file in the folder, and until this runs
     // both stacks keep a current row.
-    await recalculateCurrentForGroup(tx, newName, directoryId)
-    return versions.map((v) => v.id)
-  })
-}
-
-/**
- * Moves all versions of a file to a new directory. Uses staggered updatedAt
- * timestamps to preserve version ordering (see renameAllFileVersions).
- */
-export async function moveAllFileVersions(
-  db: DatabaseAdapter,
-  name: string,
-  fromDirectoryId: string | null,
-  toDirectoryId: string | null,
-): Promise<string[]> {
-  return sql.transaction(db, async (tx) => {
-    const versions = await queryFileVersions(tx, name, fromDirectoryId)
-    if (versions.length === 0) return []
-    // Monotonic for the same reason as renameAllFileVersions.
-    const base = Math.max(Date.now(), versions[0].updatedAt + versions.length)
-    for (let i = 0; i < versions.length; i++) {
-      await tx.runAsync(
-        'UPDATE files SET directoryId = ?, updatedAt = ? WHERE id = ?',
-        toDirectoryId,
-        base - i,
-        versions[i].id,
-      )
-    }
-    await flagObjectsForFiles(
-      tx,
-      versions.map((v) => v.id),
-    )
-    await recalculateCurrentForGroup(tx, name, toDirectoryId)
+    await recalculateCurrentForGroup(tx, to.name, to.directoryId)
     return versions.map((v) => v.id)
   })
 }
@@ -1681,7 +1667,7 @@ export async function moveAllFileVersions(
  * Moves every version of each given file's stack to a new directory in a single
  * transaction. Each id identifies its stack by (name, directoryId); all versions
  * sharing that identity move together, so a bulk move can never split a version
- * history — the same whole-stack guarantee as moveAllFileVersions, batched over
+ * history, the same whole-stack guarantee as relocateAllFileVersions, batched over
  * the distinct stacks the ids belong to.
  *
  * One null-safe join fetches every version of every selected stack at once (no
@@ -1711,7 +1697,7 @@ export async function moveFilesAllVersions(
        ORDER BY f.updatedAt DESC, f.id DESC`,
       ...fileIds,
     )
-    // Monotonic for the same reason as renameAllFileVersions: a raw now would
+    // Monotonic for the same reason as relocateAllFileVersions: a raw now would
     // move a future-clocked row backwards and lose the sync race.
     const movedIds: string[] = []
     let stamp =

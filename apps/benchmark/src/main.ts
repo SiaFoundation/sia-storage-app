@@ -5,7 +5,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
-import { generateDataset, LIBRARY_SAMPLES, librarySampleFileId } from './dataset'
+import { generateDataset, LIBRARY_SAMPLES, librarySampleFileId, seedPathChanges } from './dataset'
 import { buildQuerySpecs, buildWriteQuerySpecs } from './queries'
 import { writeReport } from './report'
 import { runBenchmark } from './runner'
@@ -50,6 +50,7 @@ async function main() {
   await runMigrations(db, sortMigrations(coreMigrations))
 
   const datasetInfo = await generateDataset(db, { scale })
+  const arriving = await seedPathChanges(db)
 
   const { service: app } = createStubAppService(db)
 
@@ -90,7 +91,7 @@ async function main() {
 
   // Phase 4: Write benchmarks (after ANALYZE, with rollback per iteration)
   console.log('\n--- Write Benchmarks ---\n')
-  const writeSpecs = buildWriteQuerySpecs(db, sampleDirId)
+  const writeSpecs = buildWriteQuerySpecs(db, sampleDirId, arriving)
   const writeResults = await runBenchmark(applyFilter(writeSpecs))
   const writeReportData = buildReport(`${approach}_writes`, datasetInfo, writeResults)
   writeReport(writeReportData, outputDir)

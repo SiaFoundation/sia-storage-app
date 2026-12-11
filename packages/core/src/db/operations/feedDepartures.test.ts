@@ -13,7 +13,7 @@ import {
   deleteEmptyDirectories,
   getOrCreateDirectoryAtPath,
 } from './directories'
-import { insertFile, insertNextVersion, moveAllFileVersions } from './files'
+import { insertFile, insertNextVersion, relocateAllFileVersions } from './files'
 import { db, setupTestDb, teardownTestDb } from './test-setup'
 import { tombstoneFilesAndThumbnails } from './trash'
 
@@ -107,8 +107,14 @@ describe('deleting a folder that holds several versions of one file', () => {
 
   it('a folder the file left once before records the newer departure', async () => {
     const { dirId, stackId } = await twoVersionsIn('Trips')
-    await moveAllFileVersions(db(), 'notes.txt', dirId, null)
-    await moveAllFileVersions(db(), 'notes.txt', null, dirId)
+    await relocateAllFileVersions(db(), 'notes.txt', dirId, {
+      name: 'notes.txt',
+      directoryId: null,
+    })
+    await relocateAllFileVersions(db(), 'notes.txt', null, {
+      name: 'notes.txt',
+      directoryId: dirId,
+    })
     const before = await seq()
 
     await tombstoneFilesAndThumbnails(db(), ['v1', 'v2'])
