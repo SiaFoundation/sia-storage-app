@@ -680,7 +680,7 @@ describe('setup after signing in', () => {
     const steps = setupSteps(fresh({ domain: 'error' }), 'Sia Storage Dev')
 
     expect(steps[1].state).toBe('failed')
-    expect(steps[1].detail).toBe('The folder could not be registered with macOS')
+    expect(steps[1].detail).toBe('macOS could not add the folder')
   })
 
   it('names the indexer generically when its URL will not parse', () => {

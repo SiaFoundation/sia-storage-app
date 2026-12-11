@@ -11,8 +11,6 @@
 export type PlatformTerms = {
   /** What a person calls this computer, after "this": Mac, PC. */
   computer: string
-  /** The operating system, where copy says what it did or refused. */
-  system: string
   /** The app that shows the synced folder. */
   fileManager: string
   /** Where the app's icon lives while no window is open. */
@@ -22,6 +20,18 @@ export type PlatformTerms = {
    * notification area icon behind the ^ arrow until the user pins it.
    */
   iconHint?: string
+  /**
+   * The line under "folder not connected" when adding the folder failed. On
+   * macOS that is the system refusing to register the domain. On Windows it is
+   * the app's own provider exiting, or failing to take the folder down at
+   * sign-out. The provider exits with code 1 whether Windows refused to
+   * register the sync root or the provider itself failed, so the app cannot
+   * tell a refusal by Windows from its own failure, and the copy does not
+   * blame Windows.
+   */
+  folderFailed: string
+  /** What the status tooltip says about that failure, and what to do. */
+  folderFailedHelp: string
   /** What the Open at login switch says when the system refused to add the app. */
   loginItemRefused: string
   /** What the switch says of a login item the user turned off in the system's settings. */
@@ -54,9 +64,11 @@ export type PlatformTerms = {
 
 const DARWIN: PlatformTerms = {
   computer: 'Mac',
-  system: 'macOS',
   fileManager: 'Finder',
   iconArea: 'menu bar',
+  folderFailed: 'macOS could not add the folder',
+  folderFailedHelp:
+    'The Sia Storage folder is not in Finder. Quit and reopen the app to add it again.',
   loginItemRefused: 'macOS did not add the app to Login Items.',
   loginItemTurnedOff: 'Turned off in System Settings, under General > Login Items.',
   removeDownload: 'Remove Download',
@@ -68,10 +80,12 @@ const DARWIN: PlatformTerms = {
 }
 const WIN32: PlatformTerms = {
   computer: 'PC',
-  system: 'Windows',
   fileManager: 'File Explorer',
   iconArea: 'notification area',
   iconHint: 'If the icon is not in sight, select the ^ arrow near the clock.',
+  folderFailed: 'Sia Storage could not connect the folder',
+  folderFailedHelp:
+    'Sia Storage could not connect its folder in File Explorer. Open Logs from the More menu for the reason, or quit and reopen the app.',
   loginItemRefused: 'Windows did not add the app to its startup apps.',
   loginItemTurnedOff: 'Turned off in Settings, under Apps > Startup.',
   removeDownload: 'Free up space',
@@ -84,9 +98,11 @@ const WIN32: PlatformTerms = {
 }
 const OTHER: PlatformTerms = {
   computer: 'computer',
-  system: 'the system',
   fileManager: 'file manager',
   iconArea: 'system tray',
+  folderFailed: 'Sia Storage could not connect the folder',
+  folderFailedHelp:
+    'Sia Storage could not connect its folder. Open Logs from the More menu for the reason, or quit and reopen the app.',
   loginItemRefused: 'The system did not add the app to its startup apps.',
   loginItemTurnedOff: "Turned off in the system's settings.",
   removeDownload: 'free up space',

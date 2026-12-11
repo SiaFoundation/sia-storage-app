@@ -18,6 +18,14 @@ describe('platform terms', () => {
     expect(platformTerms('win32').loginItemRefused).not.toContain('macOS')
   })
 
+  it('blames macOS for a folder it refused, and never blames Windows for the provider failing', () => {
+    expect(platformTerms('darwin').folderFailed).toBe('macOS could not add the folder')
+    const windows = platformTerms('win32')
+    expect(windows.folderFailed).toBe('Sia Storage could not connect the folder')
+    expect(`${windows.folderFailed} ${windows.folderFailedHelp}`).not.toContain('Windows')
+    expect(windows.folderFailedHelp).toContain('Open Logs')
+  })
+
   it("draws each platform's own file manager, and none where the app has no drawing of it", () => {
     expect(platformTerms('darwin').folderArt).toBe('finder')
     expect(platformTerms('win32').folderArt).toBe('explorer')
