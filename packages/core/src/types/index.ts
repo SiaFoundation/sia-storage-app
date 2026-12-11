@@ -14,6 +14,8 @@ export type {
 export { fileLocalMetadataKeys, fileMetadataKeys, fileRecordRowKeys, ThumbSizes } from './files'
 export type { ChangeEvent, ChangeScope } from './changes'
 export type {
+  ProviderBatch,
+  ProviderBatchOutcome,
   ProviderChanges,
   ProviderFetchResult,
   ProviderRangeResult,

@@ -22,7 +22,7 @@ beforeEach(setupTestDb)
 afterEach(teardownTestDb)
 
 const recordFolderChange = (path: string, toPath: string | null, at: number) =>
-  recordPathChanges(db(), [{ path, toPath, at }])
+  recordPathChanges(db(), [{ path, toPath, at, file: false }])
 
 /** A file made on this device, live in `folder`. */
 async function madeHere(id: string, name: string, folder: string, updatedAt: number) {
@@ -896,11 +896,52 @@ describe('a folder change made here, applied to a file that arrives after it', (
     expect(kept).toEqual([{ path: 'Other' }])
   })
 
+  it("moves another device's older version of a file moved here, and trashes one of a file deleted here", async () => {
+    await recordPathChanges(db(), [
+      { path: 'Docs/a.txt', toPath: 'Work/b.txt', at: 5000, file: true },
+      { path: 'c.txt', toPath: null, at: 5000, file: true },
+    ])
+    await arrive('a-edit', 'a.txt', 'Docs', 4000)
+    await arrive('c-edit', 'c.txt', '', 4000)
+
+    await applyPathChangesToArrivals(db(), ['a-edit', 'c-edit'], 7000)
+
+    const a = await db().getFirstAsync<{ name: string }>(
+      "SELECT name FROM files WHERE id = 'a-edit'",
+    )
+    expect(a?.name).toBe('b.txt')
+    expect(await row('a-edit')).toMatchObject({ folder: 'Work', trashedAt: null, updatedAt: 5000 })
+    expect(await row('c-edit')).toMatchObject({ trashedAt: 5000, trashedFolder: null })
+  })
+
+  it.each([
+    ['moved', 'Work/b.txt'],
+    ['deleted', null],
+  ])(
+    "keeps both of another device's versions of a file where they arrived when one was saved before the file was %s here and one after",
+    async (_change, toPath) => {
+      await recordPathChanges(db(), [{ path: 'Docs/a.txt', toPath, at: 5000, file: true }])
+      await arrive('a-edit', 'a.txt', 'Docs', 4000)
+      await arrive('a-later', 'a.txt', 'Docs', 6000)
+
+      const changed = await applyPathChangesToArrivals(db(), ['a-edit', 'a-later'], 7000)
+
+      const names = await db().getAllAsync('SELECT id, name FROM files ORDER BY id')
+      expect(names).toEqual([
+        { id: 'a-edit', name: 'a.txt' },
+        { id: 'a-later', name: 'a.txt' },
+      ])
+      expect(await row('a-edit')).toMatchObject({ folder: 'Docs', trashedAt: null })
+      expect(await row('a-later')).toMatchObject({ folder: 'Docs', trashedAt: null })
+      expect(changed.groups).toEqual([])
+    },
+  )
+
   it('applies the changes of one batch together, the deepest folder deciding', async () => {
     // B left A for Y, and A was renamed X: what was in A/B is in Y/B.
     await recordPathChanges(db(), [
-      { path: 'A', toPath: 'X', at: 6000 },
-      { path: 'A/B', toPath: 'Y/B', at: 5000 },
+      { path: 'A', toPath: 'X', at: 6000, file: false },
+      { path: 'A/B', toPath: 'Y/B', at: 5000, file: false },
     ])
     await arrive('inner', 'f.txt', 'A/B', 4000)
     await arrive('outer', 'g.txt', 'A', 4000)
@@ -909,6 +950,19 @@ describe('a folder change made here, applied to a file that arrives after it', (
 
     expect(await row('inner')).toMatchObject({ folder: 'Y/B', updatedAt: 5000 })
     expect(await row('outer')).toMatchObject({ folder: 'X', updatedAt: 6000 })
+  })
+
+  it('moves a file another device put in a folder deleted here before it with a later move of a folder above it of the same batch', async () => {
+    // A/B was deleted at 5000 and A renamed X at 7000, and the file came to A/B at 6000.
+    await recordPathChanges(db(), [
+      { path: 'A', toPath: 'X', at: 7000, file: false },
+      { path: 'A/B', toPath: null, at: 5000, file: false },
+    ])
+    await arrive('between', 'f.txt', 'A/B', 6000)
+
+    await applyPathChangesToArrivals(db(), ['between'], 8000)
+
+    expect(await row('between')).toMatchObject({ folder: 'X/B', trashedAt: null, updatedAt: 7000 })
   })
 
   it('leaves a file in Docs2 where it is after a change to Docs', async () => {

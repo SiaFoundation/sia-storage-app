@@ -128,10 +128,32 @@ export type ProviderProgress = {
 /**
  * What a write answers: the file as it now is. `stale` is set when the bytes
  * were the version the writer started from and the file has a newer one, so
- * they were discarded. The writer's copy is then the older version, and the
- * shell must have the system fetch the current one.
+ * they were discarded, or for a create with a time, when they are kept as a
+ * past version because the file has a later one. The writer's copy is then
+ * an older version, and the shell must have the system fetch the current one.
  */
 export type ProviderWriteResult = ProviderItem & { stale?: true }
+
+/**
+ * What a shell found changed in its folder while it was not running, as the
+ * state the folder ended in rather than the steps. Paths are the shell's,
+ * with '/', from the top of the library. A time is when the change was made,
+ * in milliseconds since 1970 (`applyProviderBatch`).
+ */
+export type ProviderBatch = {
+  /** A file, by its item id, is at `to` now, or was deleted where that is null. */
+  files: { id: string; to: string | null; at: number }[]
+  /** The folder at `from` is at `to` now, or was deleted where that is null. */
+  folders: { from: string; to: string | null; at: number }[]
+}
+
+/**
+ * What became of one file entry of a batch. `applied` where it reached a
+ * version, `newer` where every version of the file had a later change in
+ * the library, which each keeps, and `missing` where the library has no such
+ * file.
+ */
+export type ProviderBatchOutcome = 'applied' | 'newer' | 'missing'
 
 /** Result of placing a file's bytes at a caller-supplied path. */
 export type ProviderFetchResult = {

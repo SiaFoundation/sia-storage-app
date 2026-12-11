@@ -629,7 +629,7 @@
       },
       "trashFilesAndThumbnails:1k": {
         "reads": 113,
-        "writes": 64,
+        "writes": 66,
         "execs": 0,
         "result": "undefined",
         "plans": [
@@ -726,7 +726,7 @@
             ]
           },
           {
-            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "sql": "SELECT path, toPath, at, file, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
             "plan": [
               "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
               "LIST SUBQUERY 1",
@@ -1070,7 +1070,7 @@
             ]
           },
           {
-            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "sql": "SELECT path, toPath, at, file, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
             "plan": [
               "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
               "LIST SUBQUERY 1",
@@ -1085,7 +1085,7 @@
             ]
           },
           {
-            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
+            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt AND coalesce(f.restampedAt, 0) <= ? THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
             "plan": [
               "SEARCH f USING INDEX idx_files_version_group (name=? AND directoryId=?)",
               "LIST SUBQUERY 1",
@@ -1119,7 +1119,7 @@
             ]
           },
           {
-            "sql": "SELECT path, toPath, at, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
+            "sql": "SELECT path, toPath, at, file, restoredBatch, restoredAt, entryFolder, entryAt, batch FROM path_changes WHERE path IN (SELECT value FROM json_each(?)) AND batch > ? AND (at >= ? OR restoredBatch IS NOT NULL) ORDER BY batch, rowid",
             "plan": [
               "SEARCH path_changes USING INDEX idx_path_changes_path (path=?)",
               "LIST SUBQUERY 1",
@@ -1134,7 +1134,7 @@
             ]
           },
           {
-            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
+            "sql": "SELECT f.id, f.updatedAt, CASE WHEN f.restampedTo = f.updatedAt AND coalesce(f.restampedAt, 0) <= ? THEN f.restampedFrom ELSE f.updatedAt END AS saved FROM files f WHERE f.name = ? AND f.directoryId IS ? AND f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id NOT IN (SELECT value FROM json_each(?))",
             "plan": [
               "SEARCH f USING INDEX idx_files_version_group (name=? AND directoryId=?)",
               "LIST SUBQUERY 1",

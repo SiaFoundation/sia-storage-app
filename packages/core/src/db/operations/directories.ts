@@ -715,7 +715,7 @@ export async function deleteDirectoryAndTrashFiles(
       base -= batch.length
     }
 
-    await recordPathChanges(tx, [{ path: dir.path, toPath: null, at: trashedAt }])
+    await recordPathChanges(tx, [{ path: dir.path, toPath: null, at: trashedAt, file: false }])
     await tx.runAsync(
       `DELETE FROM directories WHERE path = ? OR path LIKE ? || '/%' ESCAPE '\\'`,
       dir.path,
@@ -942,6 +942,61 @@ export async function moveDirectory(
   })
 }
 
+/**
+ * Gives the folder `dirId` and every folder under it the paths `newPath`
+ * puts them at, making the folders above `newPath` that are missing, and
+ * stamps none of the files in them, for a caller that stamps each file
+ * itself. Answers false, changing nothing, where another folder has
+ * `newPath` already.
+ *
+ * The folders under it are found by the byte range from `path/` to `path0`
+ * ('0' follows '/'). `rebaseDirectoryTree` finds them with `LIKE 'path/%'`,
+ * which SQLite matches without regard to ASCII case, and the library can
+ * hold `G2` beside `g2`, after a rename to another case on one device and a
+ * later change at the old case on another. Moving `g2` that way would move
+ * `G2`'s folders too, and fail on the unique `directories.path` where both
+ * hold a folder of the same name.
+ */
+export async function moveDirectoryTree(
+  tx: DatabaseAdapter,
+  dirId: string,
+  newPath: string,
+): Promise<boolean> {
+  const dir = await queryDirectoryById(tx, dirId)
+  if (!dir) return false
+  if (dir.path === newPath) return true
+  const taken = await tx.getFirstAsync<{ id: string }>(
+    'SELECT id FROM directories WHERE path = ? AND id != ?',
+    newPath,
+    dirId,
+  )
+  if (taken) return false
+  const parentPath = directoryParentPath(newPath)
+  const parent = parentPath === null ? null : await getOrCreateDirectoryAtPath(tx, parentPath)
+  const inside = await tx.getAllAsync<{ id: string; path: string }>(
+    `SELECT id, path FROM directories WHERE path > ? || '/' AND path < ? || '0'`,
+    dir.path,
+    dir.path,
+  )
+  await tx.runAsync(
+    `UPDATE directories SET path = ?, nameSortKey = ?, parentId = ? WHERE id = ?`,
+    newPath,
+    naturalSortKey(newPath),
+    parent?.id ?? null,
+    dirId,
+  )
+  for (const d of inside) {
+    const path = newPath + d.path.slice(dir.path.length)
+    await tx.runAsync(
+      `UPDATE directories SET path = ?, nameSortKey = ? WHERE id = ?`,
+      path,
+      naturalSortKey(path),
+      d.id,
+    )
+  }
+  return true
+}
+
 async function rebaseDirectoryTree(
   tx: DatabaseAdapter,
   dirId: string,
@@ -988,7 +1043,7 @@ async function rebaseDirectoryTree(
   // One reading of the clock for the record and the stamps, so a file the
   // move stamped from the clock carries exactly the recorded time.
   const now = Date.now()
-  await recordPathChanges(tx, [{ path: oldPath, toPath: newPath, at: now }])
+  await recordPathChanges(tx, [{ path: oldPath, toPath: newPath, at: now, file: false }])
   await stampEditedRows(
     tx,
     {

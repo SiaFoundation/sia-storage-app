@@ -43,21 +43,41 @@ export const editedByTag = (tagId: string): EditedRows => ({
  * saved. `restampTo` sets a row's updatedAt as such a change does and keeps
  * the stamp the row had before in restampedFrom. `savedStamp` reads that
  * stamp back, and is the row's own updatedAt once anything else has stamped
- * it. A row stamped by a second change keeps the stamp from before the first.
+ * it. A row stamped by a second change keeps the stamp from before the first,
+ * and restampedAt holds the time of the last one.
+ * A move or delete of a file that a storage-provider shell's batch made and
+ * recorded stamps its versions the same way (`providerBatch.ts`).
  * A version that arrives after such a change and is placed among the ones it
  * stamped, and one moved up to make room for it, are stamped the same way
  * (`pathChanges.ts`). SQLite reads every right-hand side from the row before
  * the update.
  */
 
-/** SET clauses giving a row the updatedAt `value`, a SQL expression, as a folder change does. */
-export const restampTo = (value: string) =>
+/**
+ * SET clauses giving a row the updatedAt `value`, a SQL expression, as a
+ * folder change does. `at` is the time of that change, a SQL expression that
+ * comes before `value` in the statement. Without it the row is one moved up
+ * to make room for another and keeps the time of the change that stamped it
+ * before, if one did.
+ */
+export const restampTo = (value: string, at?: string) =>
   `restampedFrom = CASE WHEN restampedTo = updatedAt THEN restampedFrom ELSE updatedAt END,
+   restampedAt = ${at ?? 'CASE WHEN restampedTo = updatedAt THEN restampedAt END'},
    updatedAt = ${value}, restampedTo = ${value}`
 
 /** The updatedAt the row `f` had before `restampTo` stamped it, as a SQL expression. */
 export const savedStamp = (f: string) =>
   `CASE WHEN ${f}.restampedTo = ${f}.updatedAt THEN ${f}.restampedFrom ELSE ${f}.updatedAt END`
+
+/**
+ * `savedStamp` for placing a version that follows the change made at `at`, a
+ * SQL expression. A row stamped by a later change was put at its name after
+ * that one, whenever it was saved, so it counts as saved at its stamp. A
+ * file a shell's batch renamed onto the name is such a row.
+ */
+export const savedStampAsOf = (f: string, at: string) =>
+  `CASE WHEN ${f}.restampedTo = ${f}.updatedAt AND coalesce(${f}.restampedAt, 0) <= ${at}
+     THEN ${f}.restampedFrom ELSE ${f}.updatedAt END`
 
 type Row = { id: string; updatedAt: number }
 type Stamp = { id: string; u: number }
@@ -200,9 +220,9 @@ export async function stampEditedRows(
   const json = JSON.stringify(stamps)
   const U = `json_extract(j.value, '$.u')`
   await db.runAsync(
-    `UPDATE files SET ${opts.folderChange ? restampTo(U) : `updatedAt = ${U}`}
+    `UPDATE files SET ${opts.folderChange ? restampTo(U, '?') : `updatedAt = ${U}`}
      FROM json_each(?) j WHERE files.id = json_extract(j.value, '$.id')`,
-    json,
+    ...(opts.folderChange ? [now, json] : [json]),
   )
   await db.runAsync(
     `UPDATE objects SET needsSyncUp = 1

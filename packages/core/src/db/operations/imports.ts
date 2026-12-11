@@ -955,6 +955,29 @@ export async function failImportFilesInDirectory(
 }
 
 /**
+ * Points the imports still running into the folder `fromId`, and an import
+ * still being fed there, at the folder `toId`, for a folder merged into
+ * another. `finalizeImportFile` reads a row's folder when it finishes, so a
+ * copy already under way ends up in `toId`.
+ */
+export async function moveImportsToDirectory(
+  db: DatabaseAdapter,
+  fromId: string,
+  toId: string,
+): Promise<void> {
+  await db.runAsync(
+    `UPDATE import_files SET directoryId = ? WHERE directoryId = ? AND state IN ('pending','active')`,
+    toId,
+    fromId,
+  )
+  await db.runAsync(
+    `UPDATE imports SET directoryId = ? WHERE directoryId = ? AND sealed = 0`,
+    toId,
+    fromId,
+  )
+}
+
+/**
  * Startup/periodic sweep: release `active` rows whose claim is stale back to `pending`; reset a
  * `pending` row whose `nextAttemptAt` is implausibly far in the future (clock skew); seal a
  * `sealed=0` import that stopped being fed, so an abandoned open import can't block

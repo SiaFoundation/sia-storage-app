@@ -21,6 +21,7 @@ import {
 import { hasFewLocalCopies, upsertFsMeta } from './fs'
 import { getOrCreateTag, insertFileTag } from './tags'
 import { tombstoneFilesAndThumbnails, trashFilesAndThumbnails } from './trash'
+import { restampTo } from './versionStamps'
 
 /*
  * A version stack is every live row (kind 'file', neither trashed nor
@@ -1610,12 +1611,19 @@ export async function queryCurrentVersionOfStack(
  * `at` and keep each version above its own stamp, so ordering is preserved
  * and no row's clock moves backwards. Flags the versions for sync-up. The
  * caller recalculates the stack's current row.
+ *
+ * `keepSaved` keeps the stamp each row had before, as `restampTo` does. It is
+ * for a move that is recorded, which another device's older version of the
+ * file follows when it arrives and is then placed among these by when each
+ * was saved. A move that is not recorded is a write like any other, so a
+ * version another device saved before it stays under the file it moved.
  */
-async function writeRelocation(
+export async function writeRelocation(
   tx: DatabaseAdapter,
   versions: { id: string; updatedAt: number }[],
   to: { name: string; directoryId: string | null },
   at: number,
+  opts: { keepSaved?: boolean } = {},
 ): Promise<void> {
   // Version i takes base - i, so base clears each version's stamp plus its
   // place and goes no higher.
@@ -1624,12 +1632,13 @@ async function writeRelocation(
     base = Math.max(base, versions[i].updatedAt + i + 1)
   }
   await tx.runAsync(
-    `UPDATE files SET name = ?, nameSortKey = ?, directoryId = ?, updatedAt = ? - j.key
+    `UPDATE files SET name = ?, nameSortKey = ?, directoryId = ?,
+       ${opts.keepSaved ? restampTo('? - j.key', '?') : 'updatedAt = ? - j.key'}
      FROM json_each(?) j WHERE files.id = j.value`,
     to.name,
     naturalSortKey(to.name),
     to.directoryId,
-    base,
+    ...(opts.keepSaved ? [at, base, base] : [base]),
     JSON.stringify(versions.map((v) => v.id)),
   )
   await flagObjectsForFiles(

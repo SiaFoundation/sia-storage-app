@@ -12,13 +12,17 @@ import type { Migration } from '../types'
  *   file    1 for a change to one file, whose path names the file, 0 for a folder.
  *   batch   The changes recorded together, which describe one end state and
  *           are applied together.
- *   restoredBatch  For a folder's delete whose folder was restored, the last
- *           batch recorded before the restore. Null otherwise.
+ *   restoredBatch  For a folder's delete whose folder was restored, or a
+ *           file's whose file was, the last batch recorded before the
+ *           restore. Null otherwise.
  *   restoredAt  When that restore was made. Null otherwise.
  *   entryFolder, entryAt  For a folder's delete whose files another device's
  *           delete of the folder, or of a folder above it, has since taken,
- *           the `trashedFolder` and `trashedAt` that delete gave them. Null
- *           while they are in the trash entry this delete made.
+ *           the `trashedFolder` and `trashedAt` that delete gave them, and
+ *           the same for a file's delete whose file another device's delete
+ *           took, where entryFolder is null if that one trashed the file by
+ *           itself. Both null while the files are in the trash entry this
+ *           delete made.
  *
  * Rows are local and are dropped once older than the trash's 30 days.
  */
