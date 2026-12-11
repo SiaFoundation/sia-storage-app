@@ -350,8 +350,9 @@ device has `finderList()`, `finderRead()`, `finderWrite()`, `finderRename()`,
 the same for its File Explorer folder, `explorerList()`, `explorerRead()`,
 `explorerWrite()`, `explorerRename()` and `explorerRemove()`, with
 `explorerRecycle()`, which deletes a file or a folder to the Recycle Bin as
-File Explorer's Delete does, `explorerHash()`, which hashes a file in the VM
-that is too large to bring to this Mac, `holdOpen()` and `release()`, which
+File Explorer's Delete does, `explorerPutBack()`, which restores one as the
+Recycle Bin's Restore does, `explorerHash()`, which hashes a file in the VM that
+is too large to bring to this Mac, `holdOpen()` and `release()`, which
 have a program keep a file open that nobody else may rename or delete, and
 `saveTwiceWhileSending()`, which saves a file twice in place keeping its size
 and modified time, the second time once the provider has a copy of the first

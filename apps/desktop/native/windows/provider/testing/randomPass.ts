@@ -6,8 +6,8 @@
  * A seed makes a folder and a random sequence of what a person does in File
  * Explorer while the provider is not running: new files, saves in place and
  * by replacement, renames and moves of files and folders, moves out of and
- * into the folder of files and folders, deletes, outright and to the
- * Recycle Bin, new folders, a folder replaced by a copy of itself, two changes in
+ * into the folder of files and folders, deletes, trips through the Recycle
+ * Bin, new folders, a folder replaced by a copy of itself, two changes in
  * the same millisecond and a journal lost. Now and then a folder holds a few
  * hundred files. The folder is a volume held in memory, which logs the
  * change journal records NTFS would and keeps each file's creation time
@@ -84,6 +84,7 @@ export type Op = { at: number } & (
   | { kind: 'moveOut' | 'delete' | 'mkdir' | 'replaceFolder'; rel: string }
   | { kind: 'moveIn'; name: string; rel: string }
   | { kind: 'recycle'; rel: string; slot: string }
+  | { kind: 'restore'; slot: string; rel: string }
   | { kind: 'fill'; rel: string; count: number }
   | { kind: 'empty' | 'journalLost' }
 )
@@ -230,6 +231,16 @@ export function plan(seed: number): Scenario {
         bin.set(slot, { rel, taken })
         return { kind: 'recycle', rel, slot }
       }
+      case 'restore': {
+        const slots = [...bin].filter(
+          ([, b]) => free(b.rel) && (dirOf(b.rel) === '' || tree.has(dirOf(b.rel))),
+        )
+        if (!slots.length) return null
+        const [slot, { rel, taken }] = r.pick(slots)
+        for (const [k, t] of taken) tree.set(rel + k, t)
+        bin.delete(slot)
+        return { kind, slot, rel }
+      }
       case 'empty': {
         if (!bin.size) return null
         bin.clear()
@@ -272,6 +283,7 @@ export function plan(seed: number): Scenario {
     'folderDelete',
     'recycle',
     'folderRecycle',
+    'restore',
     'empty',
     'mkdir',
     'replaceFolder',
@@ -684,7 +696,7 @@ export async function world(
       })
     }
     for (const row of agreed.all()) {
-      if (!matched.has(row.id)) agreed.drop(row.id)
+      if (row.state !== 'deleted' && !matched.has(row.id)) agreed.drop(row.id)
     }
     agreed.savePosition({ journal: String(journalId), usn: String(position) }, [])
   }
@@ -735,9 +747,16 @@ export async function world(
       case 'recycle': {
         const n = v.find(op.rel)
         v.move(n, { parent: BIN, name: op.slot }, t)
-        // The Recycle Bin keeps what it holds as plain files and folders.
-        for (const k of v.postOrder(n)) Object.assign(k, { id: '', changed: true })
+        // The Recycle Bin keeps what it holds as plain files and folders,
+        // whose bytes the provider compares with their row's version.
+        for (const k of v.postOrder(n)) k.id = ''
         bin.set(op.slot, n)
+        return
+      }
+      case 'restore': {
+        const n = bin.get(op.slot) as Node
+        v.move(n, v.place(op.rel), t)
+        bin.delete(op.slot)
         return
       }
       case 'empty':
@@ -795,6 +814,7 @@ export async function world(
       ...agreed,
       write: (row) => (step(), agreed.write(row)),
       drop: (id) => (step(), agreed.drop(id)),
+      markDeleted: (id) => (step(), agreed.markDeleted(id)),
       setSent: (batch) => (step(), agreed.setSent(batch)),
       setSavedPut: (put) => (step(), agreed.setSavedPut(put)),
     }
@@ -968,7 +988,15 @@ export async function check(seed: number, opts: { crash?: boolean } = {}): Promi
     let cut = opts.crash ? Math.max(1, Math.floor(p.ops.length / 2)) : p.ops.length
     // The stopped start comes between two changes made at different times.
     while (cut < p.ops.length && p.ops[cut].at === p.ops[cut - 1].at) cut++
-    for (const op of p.ops.slice(0, cut)) w.apply(op)
+    /** Files saved by replacement, which gives them a new reference number. */
+    const replaced = new Set<string>()
+    const apply = (op: Op) => {
+      if (op.kind === 'swapSave') replaced.add(w.v.find(op.rel).lineage)
+      w.apply(op)
+    }
+    for (const op of p.ops.slice(0, cut)) apply(op)
+    /** The ids of files saved by replacement whose delete a stopped start sent. */
+    const replacedAndDeleted = new Set<string>()
     if (opts.crash) {
       // Between the last change before it and the first after, which are at
       // least 50 ms apart.
@@ -977,7 +1005,15 @@ export async function check(seed: number, opts: { crash?: boolean } = {}): Promi
       await w.runPass(1 + (seed % 13), { before: startedAt }).catch((e) => {
         if ((e as Error).message !== 'stopped') throw e
       })
-      for (const op of p.ops.slice(cut)) w.apply(op)
+      const deleted = new Set([
+        ...w.agreed.all().flatMap((row) => (row.state === 'deleted' ? [row.id] : [])),
+        ...(w.agreed.sent()?.batch.files.flatMap((f) => (f.to === null ? [f.id] : [])) ?? []),
+      ])
+      const before = new Map(w.ids)
+      for (const op of p.ops.slice(cut)) apply(op)
+      for (const [id, lineage] of before) {
+        if (replaced.has(lineage) && deleted.has(id)) replacedAndDeleted.add(id)
+      }
     }
     const { resendChanged } = await w.runPass(undefined, { resend: true })
     if (resendChanged) fails.add('batch sent again changed the library')
@@ -994,10 +1030,13 @@ export async function check(seed: number, opts: { crash?: boolean } = {}): Promi
     }
     for (const path of shown.keys()) if (!live.has(path)) fails.add('extra')
     // And each file the library had, from the start or from a start that
-    // stopped, is in the trash exactly when it is gone.
+    // stopped, is in the trash exactly when it is gone. A file saved by
+    // replacement before its delete was sent, or after it was put back, has
+    // a reference number its deleted row does not hold. Put back, it comes
+    // back as a new file, and the original stays in the trash.
     const there = new Set([...w.v.nodes.values()].filter((n) => w.inRoot(n)).map((n) => n.lineage))
     for (const [id, lineage] of w.ids) {
-      const kept = there.has(lineage)
+      const kept = there.has(lineage) && !replacedAndDeleted.has(id)
       const stack = state.filter((s) => s.stackId === id)
       const isLive = stack.some((s) => !s.trashed)
       if (kept && !isLive) fails.add('trashed but there')

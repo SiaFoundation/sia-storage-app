@@ -183,7 +183,7 @@ function commit(
     const row = agreed.get(id)
     if (!row) continue
     if (to === null) {
-      agreed.drop(id)
+      agreed.markDeleted(id)
       continue
     }
     const dir = dirOf(to)
@@ -208,8 +208,9 @@ function commit(
         state: 'pending',
       })
     }
+    const { deletedAt: _deletedAt, ...kept } = row
     agreed.write({
-      ...row,
+      ...kept,
       ...(ref !== undefined && { ref, born: born ?? '' }),
       parentId: parent?.id ?? null,
       name: to.slice(dir === '' ? 0 : dir.length + 1),
@@ -262,7 +263,7 @@ function reparentToRemadeFolders(
   const pathOf = rowPaths(all)
   const moved = new Map<string, string>()
   for (const row of all) {
-    if (!row.directory || listed.has(row.id)) continue
+    if (!row.directory || row.state === 'deleted' || listed.has(row.id)) continue
     const path = pathOf(row)
     const now = path === undefined ? undefined : paths.get(path)
     if (now?.kind === 'dir') moved.set(row.id, now.id)

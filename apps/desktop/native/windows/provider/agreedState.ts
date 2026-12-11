@@ -82,9 +82,13 @@ export type Row = {
   born: string
   /**
    * `pending` while a new item's placeholder is being made, so a crash in
-   * between does not read as a delete made here.
+   * between does not read as a delete made here. `deleted` for an item whose
+   * delete the daemon took, kept so that it is known by its reference number
+   * if it is put back from the Recycle Bin.
    */
-  state: 'pending' | 'placed'
+  state: 'pending' | 'placed' | 'deleted'
+  /** When a `deleted` row's delete was taken, in milliseconds since 1970. */
+  deletedAt?: number
 }
 
 /**
@@ -130,10 +134,18 @@ export type AgreedState = {
   /** Drops every row and what is kept beside them, keeping the library they name. */
   clear(): void
   get(id: string): Row | undefined
+  /** The `deleted` row with the reference number `ref`. */
+  deleted(ref: string): Row | undefined
   all(): Row[]
   /** Writes a row, unless it already holds exactly that. */
   write(row: Row): void
   drop(id: string): void
+  /**
+   * Keeps the row of an item whose delete the daemon took as `deleted`, so
+   * an item put back from the Recycle Bin is known by its reference number.
+   * A row with no reference number is dropped.
+   */
+  markDeleted(id: string): void
   /** The position saved by `savePosition`, or null where none was, or it was dropped with the rows. */
   position(): JournalPosition | null
   /**
@@ -186,6 +198,7 @@ type Stored = {
   ref: string
   born: string
   state: Row['state']
+  deletedAt: number | null
 }
 
 /**
@@ -211,13 +224,20 @@ function prepare(db: Database, busyTimeoutMs: number): Stored[] {
     version TEXT NOT NULL,
     ref TEXT NOT NULL,
     born TEXT NOT NULL,
-    state TEXT NOT NULL
+    state TEXT NOT NULL,
+    deletedAt INTEGER
   )`)
+  // A file written before deleted rows were kept has a table with no
+  // deletedAt, which CREATE TABLE IF NOT EXISTS leaves as it is.
+  const columns = db.query<{ name: string }, []>('PRAGMA table_info(agreed)').all()
+  if (!columns.some((c) => c.name === 'deletedAt')) {
+    db.run('ALTER TABLE agreed ADD COLUMN deletedAt INTEGER')
+  }
   // The settings, each a JSON value by its key in `Settings`.
   db.run('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
   return db
     .query<Stored, []>(
-      'SELECT id, parentId, name, directory, version, ref, born, state FROM agreed',
+      'SELECT id, parentId, name, directory, version, ref, born, state, deletedAt FROM agreed',
     )
     .all()
 }
@@ -278,7 +298,20 @@ export function openAgreedState(
 ): AgreedState {
   const { db, stored } = open(path, busyTimeoutMs)
   const rows = new Map<string, Row>()
-  for (const r of stored) rows.set(r.id, { ...r, directory: r.directory === 1 })
+  /** The ids of `deleted` rows by reference number. */
+  const deletedByRef = new Map<string, string>()
+  const index = (row: Row) => {
+    rows.set(row.id, row)
+    if (row.state === 'deleted') deletedByRef.set(row.ref, row.id)
+  }
+  const unindex = (id: string) => {
+    const row = rows.get(id)
+    if (row && deletedByRef.get(row.ref) === id) deletedByRef.delete(row.ref)
+    return rows.delete(id)
+  }
+  for (const { deletedAt, ...r } of stored) {
+    index({ ...r, directory: r.directory === 1, ...(deletedAt !== null && { deletedAt }) })
+  }
 
   let failing = false
   /**
@@ -311,8 +344,8 @@ export function openAgreedState(
   }
   const insertRow = db.query(
     `INSERT OR REPLACE INTO agreed
-       (id, parentId, name, directory, version, ref, born, state)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, parentId, name, directory, version, ref, born, state, deletedAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
   const remove = db.query('DELETE FROM agreed WHERE id = ?')
   const store = (row: Row) =>
@@ -325,6 +358,7 @@ export function openAgreedState(
       row.ref,
       row.born,
       row.state,
+      row.deletedAt ?? null,
     )
   const erase = (id: string) => remove.run(id)
   /**
@@ -355,7 +389,8 @@ export function openAgreedState(
     a.version === b.version &&
     a.ref === b.ref &&
     a.born === b.born &&
-    a.state === b.state
+    a.state === b.state &&
+    a.deletedAt === b.deletedAt
   /**
    * Drops every row and every setting but the library, and names `library`
    * as the one they are written against where given. Every other setting
@@ -375,6 +410,7 @@ export function openAgreedState(
       })(),
     )
     rows.clear()
+    deletedByRef.clear()
   }
 
   /**
@@ -435,16 +471,26 @@ export function openAgreedState(
     savedPut: () => readSetting('savedPut') ?? null,
     setSavedPut: (put) => writeSetting('savedPut', put),
     get: (id) => rows.get(id),
+    deleted(ref) {
+      const id = deletedByRef.get(ref)
+      return id === undefined ? undefined : rows.get(id)
+    },
     all: () => [...rows.values()],
     write(row) {
       const before = rows.get(row.id)
       if (before && same(before, row)) return
-      rows.set(row.id, { ...row })
+      unindex(row.id)
+      index({ ...row })
       unsaved.set(row.id, { ...row })
       if (!batching || row.state === 'pending') commit()
     },
+    markDeleted(id) {
+      const row = rows.get(id)
+      if (!row?.ref) return self.drop(id)
+      self.write({ ...row, state: 'deleted', deletedAt: Date.now() })
+    },
     drop(id) {
-      if (!rows.delete(id)) return
+      if (!unindex(id)) return
       unsaved.set(id, null)
       if (!batching) commit()
     },

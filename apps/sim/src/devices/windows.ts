@@ -1035,6 +1035,42 @@ if (Test-Path -LiteralPath $env:SIM_FILE -PathType Container) {
   }
 
   /**
+   * Puts a file or folder deleted from `path` to the Recycle Bin back there,
+   * as the Recycle Bin's Restore does: the item, which the Recycle Bin keeps
+   * as its `$R` entry, moves back to the path its `$I` record names, and the
+   * record goes. Of several items deleted from the path, as earlier runs
+   * leave, the one deleted last.
+   */
+  async explorerPutBack(path: string): Promise<void> {
+    const out = await this.host.agent<{ exitCode: number; stderr: string }>('/exec', {
+      command: [
+        'powershell.exe',
+        '-NoProfile',
+        '-Command',
+        `$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$bin = Join-Path 'C:\\$Recycle.Bin' $sid
+$latest = $null
+$latestAt = [Int64]::MinValue
+foreach ($record in Get-ChildItem -LiteralPath $bin -Force -Filter '$I*') {
+  $bytes = [IO.File]::ReadAllBytes($record.FullName)
+  $units = [BitConverter]::ToInt32($bytes, 24)
+  $from = [Text.Encoding]::Unicode.GetString($bytes, 28, ($units - 1) * 2)
+  $at = [BitConverter]::ToInt64($bytes, 16)
+  if ($from -ieq $env:SIM_FILE -and $at -gt $latestAt) { $latest = $record; $latestAt = $at }
+}
+if (-not $latest) { throw "Nothing in the Recycle Bin was deleted from $env:SIM_FILE" }
+Move-Item -LiteralPath (Join-Path $bin ('$R' + $latest.Name.Substring(2))) -Destination $env:SIM_FILE
+Remove-Item -LiteralPath $latest.FullName -Force`,
+      ],
+      env: { SIM_FILE: this.explorerPath(path) },
+    })
+    if (out.exitCode !== 0) {
+      throw new Error(`Putting ${path} back from the Recycle Bin failed: ${out.stderr.trim()}`)
+    }
+  }
+
+  /**
    * Makes the position the provider saved in the volume's change journal name
    * another journal, as a journal deleted and made again does, so that at its
    * next start it cannot tell when the changes made since were made. Run
