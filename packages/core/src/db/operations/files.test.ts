@@ -2,7 +2,7 @@ import type { DatabaseAdapter } from '../../adapters/db'
 import {
   createFileWithLocalObject,
   moveFilesAllVersions,
-  renameAllFileVersions,
+  relocateAllFileVersions,
   deleteFileAndThumbnails,
   deleteFileById,
   deleteFilesAndThumbnails,
@@ -121,13 +121,16 @@ describe('insertFile', () => {
   })
 })
 
-describe('renameAllFileVersions', () => {
+describe('relocateAllFileVersions', () => {
   it('never moves a version clock backwards, even past a future stamp', async () => {
     const future = Date.now() + 600_000
     await insertFile(db(), makeFileRecord('v-old', { name: 'pair.bin', updatedAt: future - 1 }))
     await insertFile(db(), makeFileRecord('v-new', { name: 'pair.bin', updatedAt: future }))
 
-    await renameAllFileVersions(db(), 'pair.bin', null, 'renamed.bin')
+    await relocateAllFileVersions(db(), 'pair.bin', null, {
+      name: 'renamed.bin',
+      directoryId: null,
+    })
 
     const rows = await db().getAllAsync<{ id: string; updatedAt: number }>(
       `SELECT id, updatedAt FROM files WHERE name = 'renamed.bin' ORDER BY updatedAt DESC`,
@@ -138,7 +141,7 @@ describe('renameAllFileVersions', () => {
   })
 })
 
-describe('renameAllFileVersions', () => {
+describe('relocateAllFileVersions', () => {
   it('renames a version that arrives while the rename waits for its transaction', async () => {
     await insertFile(db(), makeFileRecord('v1', { name: 'doc.txt', updatedAt: 1000 }))
     const adapter = db()
@@ -152,7 +155,7 @@ describe('renameAllFileVersions', () => {
       },
     }
 
-    await renameAllFileVersions(late, 'doc.txt', null, 'renamed.txt')
+    await relocateAllFileVersions(late, 'doc.txt', null, { name: 'renamed.txt', directoryId: null })
 
     expect(await db().getAllAsync(`SELECT id, name FROM files ORDER BY id`)).toEqual([
       { id: 'v1', name: 'renamed.txt' },
@@ -1321,7 +1324,10 @@ describe('queryRecentFiles', () => {
     await insertFile(db(), makeFileRecord('r1', { name: 'draft.txt', addedAt: 5000, updatedAt: 1 }))
     await insertFile(db(), makeFileRecord('r2', { name: 'draft.txt', addedAt: 5000, updatedAt: 2 }))
     await trashFilesAndThumbnails(db(), ['r1'])
-    await renameAllFileVersions(db(), 'draft.txt', null, 'final.txt')
+    await relocateAllFileVersions(db(), 'draft.txt', null, {
+      name: 'final.txt',
+      directoryId: null,
+    })
     // A file trashed whole, then a new file of the same name added after.
     await insertFile(
       db(),

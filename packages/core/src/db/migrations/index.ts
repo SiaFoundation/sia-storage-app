@@ -16,7 +16,9 @@ import { migration_20261112_120000_mount_copies } from './20261112_120000_mount_
 import { migration_20261118_120000_trashed_versions_index } from './20261118_120000_trashed_versions_index'
 import { migration_20261119_120000_older_versions_index } from './20261119_120000_older_versions_index'
 import { migration_20261125_120000_objects_file_indexer_index } from './20261125_120000_objects_file_indexer_index'
+import { migration_20261209_120000_path_changes } from './20261209_120000_path_changes'
 import { migration_20261214_120000_files_added_elsewhere_at } from './20261214_120000_files_added_elsewhere_at'
+import { migration_20261217_120000_files_restamped } from './20261217_120000_files_restamped'
 
 export const coreMigrations: Migration[] = [
   migration_0001_init_schema,
@@ -36,7 +38,9 @@ export const coreMigrations: Migration[] = [
   migration_20261118_120000_trashed_versions_index,
   migration_20261119_120000_older_versions_index,
   migration_20261125_120000_objects_file_indexer_index,
+  migration_20261209_120000_path_changes,
   migration_20261214_120000_files_added_elsewhere_at,
+  migration_20261217_120000_files_restamped,
 ]
 
 export function sortMigrations(migrations: Migration[]): Migration[] {

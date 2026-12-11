@@ -501,6 +501,7 @@ async function processBatch(
   let toTombstone: string[] = []
   let oldDirGroups: { name: string; directoryId: string | null }[] = []
   let emptyDirsDeleted = 0
+  let folderChanged = 0
 
   const syncableEvents = prepared.filter(
     (e): e is PreparedCreate | PreparedUpdate =>
@@ -553,6 +554,36 @@ async function processBatch(
     // no pre-existing row to contribute; directory moves come through `oldDirGroups`.
     const preUpsertGroups = await tx.files.queryNameDirGroups(
       fileUpserts.filter((r) => r.kind === 'file').map((r) => r.id),
+    )
+    // Another device's restore puts the folder back, so this device records its
+    // delete as restored, reading it from the trashed rows before the upsert
+    // clears them.
+    await tx.files.recordFolderRestoresOfTrashed(
+      remoteWins
+        .filter((e) => e.isFile && e.fileRecord.trashedAt == null)
+        .map((e) => ({
+          id: e.fileRecord.id,
+          name: e.fileRecord.name,
+          directory: e.directory ?? '',
+          updatedAt: e.fileRecord.updatedAt,
+        })),
+    )
+    // Another device's later delete of a folder deleted here moves its files
+    // to that delete's trash entry, the one a restore will name. The delete
+    // recorded here takes that entry, matched to the trashed rows by the one
+    // they are in before the upsert replaces it.
+    await tx.files.recordFolderDeletesRetrashed(
+      winners.flatMap((e) =>
+        e.kind === 'update' && e.isFile && e.fileRecord.trashedAt != null && e.trashedFolder
+          ? [
+              {
+                id: e.fileRecord.id,
+                trashedFolder: e.trashedFolder,
+                trashedAt: e.fileRecord.trashedAt,
+              },
+            ]
+          : [],
+      ),
     )
     if (fileUpserts.length > 0) {
       // Directories resolve before the upsert so a created row carries its
@@ -635,6 +666,14 @@ async function processBatch(
       })
     }
 
+    // A file another device put in a folder that this device deleted or
+    // moved before the file arrived takes that change, as it would have had
+    // it been here then.
+    const followed = await tx.files.applyPathChanges(
+      winners.filter((e) => e.isFile && e.fileRecord.trashedAt == null).map((e) => e.fileRecord.id),
+    )
+    folderChanged = followed.groups.length
+
     // Recalculate `current` for all affected version groups in one pass,
     // rather than per-file during the batch.
     const affectedFileIds: string[] = []
@@ -658,13 +697,17 @@ async function processBatch(
     if (preUpsertGroups.length > 0) {
       await tx.files.recalculateCurrentForGroups(preUpsertGroups)
     }
+    if (followed.groups.length > 0) {
+      await tx.files.recalculateCurrentForGroups(followed.groups)
+    }
 
     // Clean up directories left empty by this batch. Must run after the
     // `current` recalc above — buildRecordFilter checks `current = 1`.
-    // Candidates come from two sources: directories of files that were
-    // tombstoned or fully deleted, and source directories of moves
-    // (captured in oldDirGroups when files relocated via sync).
-    const candidateDirIds = new Set<string>()
+    // Candidates come from three sources: directories of files that were
+    // tombstoned or fully deleted, source directories of moves (captured in
+    // oldDirGroups when files relocated via sync), and the folders files
+    // left to follow a folder change made here.
+    const candidateDirIds = new Set<string>(followed.directoryIds)
     for (const g of oldDirGroups) {
       if (g.directoryId !== null) candidateDirIds.add(g.directoryId)
     }
@@ -743,7 +786,11 @@ async function processBatch(
   // Cache invalidations fire after the transaction commits so subscribers
   // never see stale state mid-write.
   let needsLibraryInvalidation =
-    creates.length > 0 || dirEntries.length > 0 || tagEntries.length > 0 || emptyDirsDeleted > 0
+    creates.length > 0 ||
+    dirEntries.length > 0 ||
+    tagEntries.length > 0 ||
+    emptyDirsDeleted > 0 ||
+    folderChanged > 0
   for (const event of updates) {
     app.caches.fileById.invalidate(event.fileId)
     needsLibraryInvalidation = true

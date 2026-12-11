@@ -333,6 +333,37 @@ export interface AppService {
      * their objects are written.
      */
     recordAddedElsewhere(fileIds: string[]): Promise<void>
+    /**
+     * Gives each live file in `fileIds` whose newest version is older than a
+     * recorded move or delete made on this device that change, as sync-down
+     * does for files arriving from other devices
+     * (`ops.applyPathChangesToArrivals`). Answers the version stacks and
+     * folders it changed, for the caller to recalculate and clean up.
+     */
+    applyPathChanges(fileIds: string[]): Promise<{
+      groups: { name: string; directoryId: string | null }[]
+      directoryIds: string[]
+    }>
+    /**
+     * Records as restored each folder delete here that took one of
+     * `arriving` into the trash, as a restore here does, for sync-down to
+     * call before it writes another device's later live versions of those
+     * files. Only a version in the folder its file was trashed from, under
+     * the name a restore gives it, counts as a restore
+     * (`ops.recordFolderRestoresOfTrashed`).
+     */
+    recordFolderRestoresOfTrashed(
+      arriving: { id: string; name: string; directory: string; updatedAt: number }[],
+    ): Promise<void>
+    /**
+     * Records, for each folder delete here that took one of `arriving` into
+     * the trash, the trash entry another device's later trashed version puts
+     * that file in, for sync-down to call before it writes those versions
+     * (`ops.recordFolderDeletesRetrashed`).
+     */
+    recordFolderDeletesRetrashed(
+      arriving: { id: string; trashedFolder: string; trashedAt: number }[],
+    ): Promise<void>
     /** Trashes files and their thumbnails. */
     trash(ids: string[]): Promise<void>
     /** Restores files and their thumbnails from trash. */

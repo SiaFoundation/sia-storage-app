@@ -101,7 +101,6 @@ export {
   insertFile,
   insertManyFiles,
   insertNextVersion,
-  moveAllFileVersions,
   moveFilesAllVersions,
   queryActiveFileSummaries,
   queryFileByContentHash,
@@ -150,7 +149,7 @@ export {
   recalculateCurrentForFileIds,
   recalculateCurrentForGroup,
   recalculateCurrentForGroups,
-  renameAllFileVersions,
+  relocateAllFileVersions,
   tombstoneAllFileVersions,
   tombstoneFiles,
   transformRow,
@@ -200,6 +199,11 @@ export {
   type SortDir,
   UNFILED_DIRECTORY_ID,
 } from './library'
+export {
+  applyPathChangesToArrivals,
+  recordFolderDeletesRetrashed,
+  recordFolderRestoresOfTrashed,
+} from './pathChanges'
 export * from './mountCopies'
 export * from './providerChanges'
 export {

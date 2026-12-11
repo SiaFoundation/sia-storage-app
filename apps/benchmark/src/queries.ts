@@ -1,8 +1,8 @@
 import type { DatabaseAdapter } from '@siastorage/core/adapters'
 import type { AppService } from '@siastorage/core/app'
-import { OLDER_VERSION_TRASH_AGE } from '@siastorage/core/config'
+import { OLDER_VERSION_TRASH_AGE, TRASH_AUTO_PURGE_AGE } from '@siastorage/core/config'
 import * as ops from '@siastorage/core/db/operations'
-import { INDEXER_URL, LIBRARY_SAMPLES } from './dataset'
+import { PATH_CHANGES_AT, INDEXER_URL, LIBRARY_SAMPLES } from './dataset'
 import type { QuerySpec } from './types'
 
 export function buildQuerySpecs(
@@ -158,7 +158,11 @@ const ORPHAN_SCAN_BATCH = Array.from({ length: 500 }, (_, i) => `f-${i * 7}`)
  * run inside a transaction that is rolled back after each run. Trash and move
  * run as the app runs them and undo their own mutations.
  */
-export function buildWriteQuerySpecs(db: DatabaseAdapter, sampleDirId: string): QuerySpec[] {
+export function buildWriteQuerySpecs(
+  db: DatabaseAdapter,
+  sampleDirId: string,
+  arriving: { arriving: string; following: string[]; elsewhere: string[] } | null,
+): QuerySpec[] {
   // The ops open their own transaction, and SQLite cannot BEGIN inside a
   // SAVEPOINT, so the rollback has to come from the adapter's transaction. The
   // op joins it through `tx`, and throwing at the end rolls the whole run back.
@@ -259,6 +263,37 @@ export function buildWriteQuerySpecs(db: DatabaseAdapter, sampleDirId: string): 
         await ops.restoreFilesAndThumbnails(db, ids)
       },
     },
+    // A sync-down batch of 1,000 files that no recorded change reaches. The
+    // reads do not grow with the files in the batch. Before the move specs,
+    // which leave files in the sample folder.
+    {
+      name: 'applyPathChangesToArrivals:100k(1k files)',
+      category: 'write',
+      run: withRollback(async (tx) => {
+        if (!arriving) throw new Error('this library records no path changes')
+        const changed = await ops.applyPathChangesToArrivals(
+          tx,
+          arriving.elsewhere,
+          PATH_CHANGES_AT,
+        )
+        return changed.groups.length
+      }),
+    },
+    // The same batch once every change is older than the trash keeps it, as
+    // on a library that records none: one read.
+    {
+      name: 'applyPathChangesToArrivals:none(1k files)',
+      category: 'write',
+      run: withRollback(async (tx) => {
+        if (!arriving) throw new Error('this library records no path changes')
+        const changed = await ops.applyPathChangesToArrivals(
+          tx,
+          arriving.elsewhere,
+          PATH_CHANGES_AT + TRASH_AUTO_PURGE_AGE + 1,
+        )
+        return changed.groups.length
+      }),
+    },
     {
       name: 'moveFilesAllVersions:1k',
       category: 'write',
@@ -350,6 +385,38 @@ export function buildWriteQuerySpecs(db: DatabaseAdapter, sampleDirId: string): 
           ...ids,
         )
         await ops.recalculateCurrentForGroups(tx, groups)
+      }),
+    },
+    // A file from another device arriving in a folder this device moved,
+    // among 100,000 recorded changes. Sync-down reads the changes at the
+    // folders above the file, by index, not every one.
+    {
+      name: 'applyPathChangesToArrivals:100k',
+      category: 'write',
+      run: withRollback(async (tx) => {
+        if (!arriving) throw new Error('this library records no path changes')
+        const changed = await ops.applyPathChangesToArrivals(
+          tx,
+          [arriving.arriving],
+          PATH_CHANGES_AT,
+        )
+        return changed.groups.length
+      }),
+    },
+    // The files of that folder arriving together. Each adds one read, for its
+    // stamp at the new path, and one write. The folders and the sync-up flags
+    // are one statement each for the whole batch.
+    {
+      name: 'applyPathChangesToArrivals:100k(folder of files)',
+      category: 'write',
+      run: withRollback(async (tx) => {
+        if (!arriving) throw new Error('this library records no path changes')
+        const changed = await ops.applyPathChangesToArrivals(
+          tx,
+          arriving.following,
+          PATH_CHANGES_AT,
+        )
+        return changed.groups.length
       }),
     },
     {

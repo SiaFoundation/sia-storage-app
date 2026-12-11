@@ -12,10 +12,9 @@ import { getOrCreateDirectoryAtPath, insertDirectory } from './directories'
 import {
   insertFile,
   insertNextVersion,
-  moveAllFileVersions,
   recalculateCurrentForFileIds,
   recalculateCurrentForGroups,
-  renameAllFileVersions,
+  relocateAllFileVersions,
   updateFile,
 } from './files'
 import { deleteObject, insertObject, upsertManyObjects } from './localObjects'
@@ -235,7 +234,7 @@ describe('stacks meeting and parting', () => {
     const before = await feedSeqOf('b')
 
     // A rename stamps the renamed rows above every clock they had.
-    await renameAllFileVersions(db(), 'a.txt', null, 'b.txt')
+    await relocateAllFileVersions(db(), 'a.txt', null, { name: 'b.txt', directoryId: null })
 
     expect(await stackIdsOf('a', 'b')).toEqual(['a', 'a'])
     expect(await feedSeqOf('b')).toBeGreaterThan(before)
@@ -247,7 +246,7 @@ describe('stacks meeting and parting', () => {
     await file('a', { name: 'a.txt' })
     await insertNextVersion(db(), 'a', { id: 'n', size: 1, hash: 'sha256:h' })
 
-    await moveAllFileVersions(db(), 'a.txt', null, dir.id)
+    await relocateAllFileVersions(db(), 'a.txt', null, { name: 'a.txt', directoryId: dir.id })
 
     expect(await ledger()).toEqual([{ id: 'a', parentId: '', reason: 'moved' }])
   })
@@ -276,7 +275,7 @@ describe('stacks meeting and parting', () => {
     await file('v1', { name: 'a.txt', updatedAt: 1000 })
     await file('v2', { name: 'a.txt', updatedAt: 2000 })
     await trashFilesAndThumbnails(db(), ['v1'])
-    await renameAllFileVersions(db(), 'a.txt', null, 'b.txt')
+    await relocateAllFileVersions(db(), 'a.txt', null, { name: 'b.txt', directoryId: null })
 
     await restoreFilesAndThumbnails(db(), ['v1'])
 
@@ -371,12 +370,18 @@ describe('stack identity over random operations', () => {
       } else if (op === 2) {
         const name = pick(names)
         if (name !== target.name) {
-          await renameAllFileVersions(db(), target.name, target.directoryId, name)
+          await relocateAllFileVersions(db(), target.name, target.directoryId, {
+            name,
+            directoryId: target.directoryId,
+          })
         }
       } else if (op === 3) {
         const dir = await pickDir()
         if (dir !== target.directoryId) {
-          await moveAllFileVersions(db(), target.name, target.directoryId, dir)
+          await relocateAllFileVersions(db(), target.name, target.directoryId, {
+            name: target.name,
+            directoryId: dir,
+          })
         }
       } else if (op === 4) {
         await updateFile(db(), { id: target.id, name: pick(names) }, { updatedAt: clock - 20 })

@@ -638,6 +638,9 @@ export function buildDbNamespaces(
       recalculateCurrentForGroups: (groups) => ops.recalculateCurrentForGroups(db, groups),
       queryNameDirGroups: (fileIds) => ops.queryNameDirGroups(db, fileIds),
       recordAddedElsewhere: (fileIds) => ops.recordAddedElsewhere(db, fileIds),
+      applyPathChanges: (fileIds) => ops.applyPathChangesToArrivals(db, fileIds),
+      recordFolderRestoresOfTrashed: (arriving) => ops.recordFolderRestoresOfTrashed(db, arriving),
+      recordFolderDeletesRetrashed: (arriving) => ops.recordFolderDeletesRetrashed(db, arriving),
       deleteLost: async (indexerURL) => {
         const count = await ops.deleteLostFilesAndThumbnails(db, indexerURL)
         if (count > 0) {
@@ -771,7 +774,10 @@ export function buildDbNamespaces(
       },
       renameFile: async (id, newName) => {
         const renamed = await forStack(id, (tx, stack) =>
-          ops.renameAllFileVersions(tx, stack.name, stack.directoryId, normalizeName(newName)),
+          ops.relocateAllFileVersions(tx, stack.name, stack.directoryId, {
+            name: normalizeName(newName),
+            directoryId: stack.directoryId,
+          }),
         )
         if (renamed.length === 0) return
         for (const renamedId of renamed) caches.fileById.invalidate(renamedId)
@@ -779,7 +785,10 @@ export function buildDbNamespaces(
       },
       moveFile: async (id, dirId) => {
         const moved = await forStack(id, (tx, stack) =>
-          ops.moveAllFileVersions(tx, stack.name, stack.directoryId, dirId),
+          ops.relocateAllFileVersions(tx, stack.name, stack.directoryId, {
+            name: stack.name,
+            directoryId: dirId,
+          }),
         )
         if (moved.length === 0) return
         caches.directories.invalidateAll()

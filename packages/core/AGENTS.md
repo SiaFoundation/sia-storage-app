@@ -15,6 +15,16 @@ applyTo: 'packages/core/**'
   moving something.
 - A change to upload, sync, import, trash, or delete behavior needs a test under
   `apps/integration/test/`. A unit test does not cover two devices disagreeing.
+- The library keeps three records beside its file and folder rows, each for another
+  reader. The feed is what a storage-provider shell, the folder in Finder or File
+  Explorer, reads to follow the library. `feedSeq` on `files` and `directories` is the
+  order rows were written in on this device, and `feed_departures` has a row for each
+  item that left a folder (`src/db/operations/providerChanges.ts`, read through
+  `app.provider.list` and `changes`). `mount_copies`, described next, is which files the
+  shell's folder holds whole. `path_changes` records a folder's delete, rename or move
+  made on this device, each with its time, for the trash's 30 days. Sync-down applies
+  them to another device's older file that arrives after one
+  (`src/db/operations/pathChanges.ts`).
 - A device has up to two places for a file's bytes. The cache is this app's own
   folder, recorded in `fs` with one row per version. The mount is the folder a file
   manager shows, where the operating system keeps its own copy, recorded in

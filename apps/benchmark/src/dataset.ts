@@ -225,6 +225,67 @@ export const LIBRARY_SAMPLES = {
   moveTargetDirId: 'dir-0049',
 }
 
+/** When the changes `seedPathChanges` records were made, later than every stamp in the dataset. */
+export const PATH_CHANGES_AT = 4_000_000_000_000
+
+/**
+ * Records 100,000 folder moves in path_changes, each its own batch, as a
+ * busy month of moves can leave within the trash's 30 days, and then a move
+ * of the folder holding one live file to another folder. Answers that file,
+ * for the spec that has it arrive from another device, up to 500 live files
+ * of that folder, which all follow the move, and 1,000 live files in other
+ * folders, which no recorded change reaches. A base commit with no
+ * path_changes table records nothing and answers null.
+ */
+export async function seedPathChanges(
+  db: DatabaseAdapter,
+): Promise<{ arriving: string; following: string[]; elsewhere: string[] } | null> {
+  const table = await db.getFirstAsync(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'path_changes'",
+  )
+  if (!table) return null
+  await db.runAsync(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+     INSERT INTO path_changes (path, toPath, at, batch)
+     SELECT 'away-' || i, 'back-' || i, ?, i FROM n`,
+    PATH_CHANGES_AT,
+  )
+  const arriving = await db.getFirstAsync<{ id: string; path: string }>(
+    `SELECT f.id, d.path FROM files f JOIN directories d ON d.id = f.directoryId
+     WHERE f.directoryId = ? AND f.kind = 'file' AND f.trashedAt IS NULL ORDER BY f.id LIMIT 1`,
+    LIBRARY_SAMPLES.sampleDirId,
+  )
+  const target = await db.getFirstAsync<{ path: string }>(
+    'SELECT path FROM directories WHERE id = ?',
+    LIBRARY_SAMPLES.moveTargetDirId,
+  )
+  if (!arriving || !target) throw new Error('dataset has no file to arrive in the sample folder')
+  await db.runAsync(
+    'INSERT INTO path_changes (path, toPath, at, batch) VALUES (?, ?, ?, 100001)',
+    arriving.path,
+    target.path,
+    PATH_CHANGES_AT,
+  )
+  const elsewhere = await db.getAllAsync<{ id: string }>(
+    `SELECT f.id FROM files f LEFT JOIN directories d ON d.id = f.directoryId
+     WHERE f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL
+       AND (d.path IS NULL OR (d.path != ? AND d.path NOT LIKE ? || '/%'))
+     ORDER BY f.id LIMIT 1000`,
+    arriving.path,
+    arriving.path,
+  )
+  const following = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM files WHERE directoryId = ? AND kind = 'file' AND trashedAt IS NULL
+       AND deletedAt IS NULL ORDER BY id LIMIT 500`,
+    LIBRARY_SAMPLES.sampleDirId,
+  )
+  return {
+    arriving: arriving.id,
+    following: following.map((f) => f.id),
+    elsewhere: elsewhere.map((f) => f.id),
+  }
+}
+
 /** A file in the middle of the records, so filePosition has to count half the
  * library at any scale. */
 export function librarySampleFileId(info: DatasetInfo): string {
