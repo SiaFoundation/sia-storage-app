@@ -42,18 +42,12 @@
  * startup replaces it (`Daemon.reconcile`).
  */
 
-import {
-  app,
-  autoUpdater,
-  dialog,
-  type MenuItemConstructorOptions,
-  net,
-  Notification,
-} from 'electron'
+import { app, autoUpdater, type MenuItemConstructorOptions, net, Notification } from 'electron'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { DesktopConfig } from './config'
 import { log } from './log'
+import { showMessageBox } from './messageBox'
 import { buildVariant } from './paths'
 import { type AvailableUpdate, type FeedRelease, pickUpdate, windowsFeedAnswer } from './updateFeed'
 import { parseVersion } from './versions'
@@ -427,7 +421,7 @@ function announce(version: string): void {
  */
 async function report(message: string, detail: string): Promise<void> {
   app.focus({ steal: true })
-  await dialog.showMessageBox({ message, detail })
+  await showMessageBox(appName, { message, detail })
 }
 
 /** A staged update keeps Restart on offer while a newer one downloads. */

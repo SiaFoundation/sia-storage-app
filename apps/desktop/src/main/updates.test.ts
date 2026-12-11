@@ -193,6 +193,10 @@ describe('the updater', () => {
     expect(calls).toEqual(['beginQuit', 'destroyAllWindows', 'quitAndInstall', 'cancelQuit'])
     expect(updateState()).toEqual({ status: 'ready', version: '1.2.0' })
     expect(showMessageBox).toHaveBeenCalledTimes(1)
+    // Electron would title it with the package name, which is the bundle id.
+    expect(showMessageBox).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Sia Storage Beta', noLink: true }),
+    )
   })
 
   it('keeps the staged update, says so, and stops checking when a newer download the user asked for fails', async () => {

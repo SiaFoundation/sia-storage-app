@@ -9,7 +9,7 @@
  * attaches to the daemon, brings the OS mount up, and relays calls.
  */
 
-import { app, dialog, shell } from 'electron'
+import { app, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { registerBridge } from './bridge'
@@ -19,6 +19,7 @@ import { Daemon, type DaemonIdentity, type DaemonSpawn, expectedDaemonBuild } fr
 import { forcedResetPending } from './forcedReset'
 import { confirmSignOut, warnWipeBlocked, wipeLibrary } from './signout'
 import { log } from './log'
+import { showMessageBox } from './messageBox'
 import {
   createLoginItem,
   electronLoginItemSystem,
@@ -184,7 +185,7 @@ async function confirmRestartDaemon(running: DaemonIdentity | null): Promise<boo
   // Startup waits on the answer, and the app has no window in front, so the
   // alert is brought forward with it rather than opening behind another app.
   app.focus({ steal: true })
-  const { response } = await dialog.showMessageBox({
+  const { response } = await showMessageBox(desktopConfig().displayName, {
     type: 'warning',
     buttons: ['Restart', 'Not Now'],
     defaultId: 0,
