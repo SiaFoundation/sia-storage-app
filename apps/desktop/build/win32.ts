@@ -343,6 +343,12 @@ export async function buildWindows(
   })
   // After stamping, which rewrites both executables and would void a signature.
   if (options.sign) await signFolder(appDir, options.sign)
+  // The provider compiles `shim.c` with the runtime's own C compiler each
+  // time it starts, and a runtime that cannot leaves the app with no folder
+  // and nothing else wrong. The one that ships does it here. That covers
+  // this machine's architecture only, and not ARM Windows, where the same
+  // x64 runtime runs emulated and the compiler in Bun 1.3.14 fails.
+  await $`${runtime} ${join(resources, 'provider.js')} check`
 
   return { appDir, executable, version }
 }

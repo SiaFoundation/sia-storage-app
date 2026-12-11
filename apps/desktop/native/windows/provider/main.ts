@@ -11,10 +11,13 @@
  * its standard input closes, which is how the app stops it and what happens
  * when the app dies. `remove` takes the folder down at sign-out, as
  * `teardown.ts` says, prints `removing` as it goes, and exits 2 while that
- * is not finished.
+ * is not finished. `check` compiles `shim.c` and exits, which is how the
+ * build finds out that the runtime it ships can compile it on the build
+ * machine.
  *
  * usage: bun main.ts serve <folder> <mount id> <display name> <icon>
  *        bun main.ts remove <folder> <mount id>
+ *        bun main.ts check
  *
  * `serve` reads the daemon's provider socket and the handoff directory from
  * SIA_PROVIDER_SOCKET and SIA_HANDOFF_DIR, as the daemon does. Both modes log
@@ -28,7 +31,7 @@ import { addAppender, formatPlainLog, logger } from '@siastorage/logger'
 import { sendIpcCommand } from '@siastorage/node-adapters/ipc'
 import { type HeldMountLink, holdMountLink } from '@siastorage/node-adapters/mountLink'
 import { getDataDir } from '@siastorage/node-adapters/paths'
-import { connectCloudFiles, takeWaiting } from './cloudFiles'
+import { compileShim, connectCloudFiles, takeWaiting } from './cloudFiles'
 import { createFolder, prune } from './folder'
 import { registerSyncRoot, syncRootRegistered, unregisterSyncRoot } from './syncRoot'
 import { type SyncRoot, teardown } from './teardown'
@@ -223,4 +226,9 @@ const logFile = join(getDataDir(), 'provider.log')
 addAppender({ write: (entry) => appendFileSync(logFile, `${formatPlainLog(entry)}\n`) })
 if (mode === 'serve') await serve(root, mountId, name, icon)
 else if (mode === 'remove') remove(root, mountId)
-else throw new Error('usage: bun main.ts serve|remove <folder> <mount id> [<display name> <icon>]')
+else if (mode === 'check') compileShim()
+else {
+  throw new Error(
+    'usage: bun main.ts serve|remove <folder> <mount id> [<display name> <icon>], or bun main.ts check',
+  )
+}
