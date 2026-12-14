@@ -97,7 +97,7 @@ mock.module('electron', () => ({
 }))
 process.env.SIA_DATA_DIR = dataDir
 
-const { createWindowsIntegration, providerScriptPath } = await import('./win32')
+const { createWindowsIntegration, providerScriptPath, removeFolder } = await import('./win32')
 const { log } = await import('../log')
 
 const config = {
@@ -191,6 +191,16 @@ describe('the Windows folder provider, as the app runs it', () => {
   it('keeps the folder before a reset, since its next rebuild keeps what has not uploaded', async () => {
     expect(await createWindowsIntegration().discard(config.domainId)).toBe(false)
     expect(readFileSync(runs, 'utf8')).toBe('')
+  })
+
+  it('removes the folder for an app that was never opened, whose data directory does not exist yet', async () => {
+    process.env.SIA_DATA_DIR = join(dataDir, 'never-opened')
+    try {
+      expect(await removeFolder(config, 5_000)).toBe('done')
+      expect(modes()).toEqual(['remove'])
+    } finally {
+      process.env.SIA_DATA_DIR = dataDir
+    }
   })
 
   it('does not report the mount gone when removing the folder fails, so the wipe is held', async () => {
