@@ -92,6 +92,7 @@ export async function addDevice(
   if (session.state.live && (kind === 'cli' || kind === 'desktop' || kind === 'windows')) {
     throw new Error(`A live session runs phones only, and ${name} is a ${kind} device`)
   }
+  const installed = kind === 'windows' ? windows.windowsBuild() : null
   await session.update((s) => {
     if (s.devices[name]) throw new Error(`Device ${name} already exists`)
     // The desktop test build has one app and one Finder folder per Mac, and
@@ -110,6 +111,7 @@ export async function addDevice(
       kind,
       dir: session.deviceDir(name),
       ...(opts.signedOut ? { signedOut: true } : {}),
+      ...(installed ? { installed } : {}),
     }
   })
   return openDevice(session, name)

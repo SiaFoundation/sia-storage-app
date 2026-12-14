@@ -19,6 +19,7 @@
  */
 
 import { $ } from 'bun'
+import { parseArgs } from 'node:util'
 import {
   closeSync,
   cpSync,
@@ -259,6 +260,20 @@ export type WindowsBuildOptions = {
   buildNumber?: string
   /** Signs each executable, DLL and addon once the folder is assembled. */
   sign?: Signer | null
+  /**
+   * The x64 bun.exe that ships as the sync program, the Bun running this
+   * build unless another is named. sim names one to run the app under
+   * another Bun version. The Bun running the build still bundles the daemon
+   * and the provider, whichever Bun ships.
+   */
+  runtime?: string
+  /**
+   * Whether the build runs the provider's `check` with the shipped runtime.
+   * Sim turns it off for every build it installs, since a runtime that fails
+   * the check would stop the build, and sim builds one on purpose to show the
+   * failure in its scenarios.
+   */
+  checkProvider?: boolean
 }
 
 export type WindowsBuildResult = {
@@ -289,8 +304,10 @@ export async function buildWindows(
     throw new Error(`No Electron at ${electron}. Run bun run desktop:setup.`)
   }
   assertX64(join(electron, 'electron.exe'))
-  // The Bun running this build is the runtime that ships, as `which bun` is on macOS.
-  assertX64(process.execPath)
+  // The Bun running this build is the runtime that ships unless the options
+  // name another, as `which bun` is on macOS.
+  const shippedRuntime = options.runtime ?? process.execPath
+  assertX64(shippedRuntime)
   console.log('Bundling…')
   await $`bun run build`.cwd(root)
   const built = join(root, 'out')
@@ -323,7 +340,7 @@ export async function buildWindows(
 
   const runtime = join(resources, windowsRuntimeName(identity.appName))
   await buildDaemon(resources, daemonBuild, ADDON)
-  cpSync(process.execPath, runtime)
+  cpSync(shippedRuntime, runtime)
   await buildProvider(resources)
 
   const icon = join(root, 'assets', 'icons', windowsAppIcon(identity.appBundleId))
@@ -345,12 +362,13 @@ export async function buildWindows(
   if (options.sign) await signFolder(appDir, options.sign)
   // The provider compiles `shim.c` with the runtime's own C compiler each
   // time it starts, and a runtime that cannot leaves the app with no folder
-  // and nothing else wrong. The one that ships does it here. That covers
-  // this machine's architecture only, and not ARM Windows, where the same
-  // x64 runtime runs emulated and the compiler in Bun 1.3.14 fails. The
-  // release workflow installs the app on an ARM runner for that
+  // and nothing else wrong. The one that ships does it here, unless the
+  // build is told not to. That covers the architecture of the machine that
+  // builds, so a build on x64 says nothing of ARM Windows, where the same x64
+  // runtime runs emulated and the compiler in Bun 1.3.14 fails. The release
+  // workflow installs the app on an ARM runner for that
   // (`windowsInstallCheck.ts`).
-  await $`${runtime} ${join(resources, 'provider.js')} check`
+  if (options.checkProvider !== false) await $`${runtime} ${join(resources, 'provider.js')} check`
 
   return { appDir, executable, version }
 }
@@ -427,6 +445,8 @@ export async function windowsRelease(input: {
   version: string
   buildNumber?: string
   environment: Record<string, string | undefined>
+  runtime?: string
+  checkProvider?: boolean
 }): Promise<WindowsInstaller> {
   const identity = windowsIdentity(input.context, input.environment)
   // Read before the build, so a partial set of signing variables fails in seconds.
@@ -436,6 +456,8 @@ export async function windowsRelease(input: {
     version: input.version,
     buildNumber: input.buildNumber,
     sign,
+    runtime: input.runtime,
+    checkProvider: input.checkProvider,
   })
   console.log('Packing the installer…')
   const signingVendor = sign ? await squirrelSigningVendor() : null
@@ -524,11 +546,35 @@ async function stamp(
   await $`${rcedit} ${args}`
 }
 
+/**
+ * `bun run build/win32.ts [context] [--runtime <bun.exe>] [--no-provider-check]`,
+ * the options `WindowsBuildOptions` describes.
+ */
+export function windowsBuildArgs(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      runtime: { type: 'string' },
+      'no-provider-check': { type: 'boolean' },
+    },
+    allowPositionals: true,
+  })
+  if (positionals.length > 1) throw new Error(`Takes one context, not ${positionals.join(' ')}`)
+  return {
+    context: positionals[0],
+    runtime: values.runtime,
+    checkProvider: !values['no-provider-check'],
+  }
+}
+
 if (import.meta.main) {
+  const args = windowsBuildArgs(process.argv.slice(2))
   const installer = await windowsRelease({
-    context: process.argv[2] ?? process.env.SIA_CONTEXT ?? 'dev',
+    context: args.context ?? process.env.SIA_CONTEXT ?? 'dev',
     version: APP_VERSION,
     environment: process.env,
+    runtime: args.runtime,
+    checkProvider: args.checkProvider,
   })
   console.log(`\nInstaller: ${installer.setup}`)
 }

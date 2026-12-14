@@ -104,17 +104,20 @@ Windows, since it copies the Electron `bun install` fetched there and the Bun
 running the build, both x64: `bun run build/win32.ts <context>` from
 `apps/desktop` writes the app folder to `dist/win32/<app name>`, and
 Setup.exe, the full package and the release list to
-`dist/win32/<app name> installer`. On Windows, `build/release.ts` runs the
-same build for a tag, which the release workflow's Windows job does for each
-app the tag builds. The daemon and the provider are scripts for the bundled
-Bun runtime, and the provider compiles its C shim when it connects, so nothing
-native is built. A Windows build reads only the identity from the committed
-`<context>.example.env` and any `SIA_*` variables over it, since it has no
-Apple settings to sign with. With the five `AZURE_*` variables set,
-`build/windowsSign.ts` signs it with the Foundation's certificate in Azure Key
-Vault, as SiaFoundation/desktop does, and without the vault or certificate
-named it is unsigned. Squirrel signs the launcher, its `Update.exe` and
-Setup.exe while it packs, through a stand-in signtool.exe
+`dist/win32/<app name> installer`. `--runtime <bun.exe>` ships another x64 Bun
+in place of the one running the build, and `--no-provider-check` skips running
+the provider's `check` with it. sim passes `--no-provider-check` for every
+installer it builds, and `--runtime` to build one with another Bun. On
+Windows, `build/release.ts` runs the same build for a tag, which the release
+workflow's Windows job does for each app the tag builds. The daemon and the
+provider are scripts for the bundled Bun runtime, and the provider compiles
+its C shim when it connects, so nothing native is built. A Windows build reads
+only the identity from the committed `<context>.example.env` and any `SIA_*`
+variables over it, since it has no Apple settings to sign with. With the five
+`AZURE_*` variables set, `build/windowsSign.ts` signs it with the Foundation's
+certificate in Azure Key Vault, as SiaFoundation/desktop does, and without the
+vault or certificate named it is unsigned. Squirrel signs the launcher, its
+`Update.exe` and Setup.exe while it packs, through a stand-in signtool.exe
 (`build/squirrelSigntool.ts`). Before anything is attached, the release
 workflow installs each Windows app from its Setup.exe on an x64 and an ARM
 runner, starts it with no account and uninstalls it

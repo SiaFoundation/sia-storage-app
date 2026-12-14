@@ -40,13 +40,14 @@ describe('desktop devices', () => {
     })
   })
 
-  test("a context's local env file wins over its example", () => {
+  test("a context's local env file wins over its example, unless only the example is asked for", () => {
     const dir = scratch()
     writeFileSync(join(dir, 'x.example.env'), '# note\nSIA_APP_NAME=Example\nSIA_DOMAIN_ID=ex\n')
     writeFileSync(join(dir, 'x.env'), 'SIA_APP_NAME=Local\n')
     const identity = desktopIdentity('x', dir)
     expect(identity.appName).toBe('Local')
     expect(identity.domainId).toBe('ex')
+    expect(desktopIdentity('x', dir, false).appName).toBe('Example')
   })
 
   test('env files skip comments and blank lines', () => {

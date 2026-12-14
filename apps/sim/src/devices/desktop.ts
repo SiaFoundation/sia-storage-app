@@ -74,10 +74,13 @@ const PERSONAL_CONTEXTS = ['prod', 'beta']
 /**
  * The identity a build context installs under, read from the same env files
  * packaging reads, the gitignored `<context>.env` over the committed example.
+ * `local` false reads the example alone, as a build in the Windows VM does,
+ * since the checkout sim sends there carries no gitignored file.
  */
 export function desktopIdentity(
   context = process.env.SIM_DESKTOP_CONTEXT ?? 'test',
   envDir = join(REPO_ROOT, 'apps/desktop/env'),
+  local = true,
 ): DesktopIdentity {
   if (PERSONAL_CONTEXTS.includes(context)) {
     throw new Error(
@@ -86,10 +89,10 @@ export function desktopIdentity(
   }
   const example = join(envDir, `${context}.example.env`)
   if (!existsSync(example)) throw new Error(`No desktop build context named ${context}`)
-  const local = join(envDir, `${context}.env`)
+  const localFile = join(envDir, `${context}.env`)
   const values = {
     ...parseEnvFile(readFileSync(example, 'utf8')),
-    ...(existsSync(local) ? parseEnvFile(readFileSync(local, 'utf8')) : {}),
+    ...(local && existsSync(localFile) ? parseEnvFile(readFileSync(localFile, 'utf8')) : {}),
   }
   return {
     context,

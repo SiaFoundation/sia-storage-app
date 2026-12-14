@@ -53,6 +53,13 @@ export type DeviceRecord = {
   photos?: string[]
   /** For a Windows device, the commit its running app was built from. */
   commit?: string
+  /**
+   * For a Windows device, set when it runs the installed test build instead
+   * of the app from source, with the Bun version that build ships, or null
+   * for the VM's own Bun. `SIM_WINDOWS_BUILD` and `SIM_WINDOWS_RUNTIME` set
+   * it when the device is added.
+   */
+  installed?: { bun: string | null }
   /** For a desktop device, the port its app serves the Chrome DevTools Protocol on. */
   debugPort?: number
   /**

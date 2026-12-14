@@ -12,6 +12,7 @@ import {
   squirrelVersion,
   windowsAppIcon,
   windowsAppUserModelId,
+  windowsBuildArgs,
   windowsConfig,
   windowsExecutableName,
   windowsFileVersion,
@@ -262,6 +263,31 @@ describe('packing the installer', () => {
         environment: { AZURE_KEY_VAULT_URI: 'https://vault.example' },
       }),
     ).rejects.toThrow(/missing AZURE_CLIENT_ID/)
+  })
+})
+
+describe('the build command', () => {
+  it('names no runtime and keeps the provider check when given only a context', () => {
+    expect(windowsBuildArgs(['test'])).toEqual({
+      context: 'test',
+      runtime: undefined,
+      checkProvider: true,
+    })
+  })
+
+  it('reads the runtime to ship and turns the provider check off', () => {
+    expect(
+      windowsBuildArgs([
+        'test',
+        '--runtime',
+        'C:\\Tools\\bun-1.3.14\\bun.exe',
+        '--no-provider-check',
+      ]),
+    ).toEqual({ context: 'test', runtime: 'C:\\Tools\\bun-1.3.14\\bun.exe', checkProvider: false })
+  })
+
+  it('refuses a second context', () => {
+    expect(() => windowsBuildArgs(['test', 'beta'])).toThrow('one context')
   })
 })
 

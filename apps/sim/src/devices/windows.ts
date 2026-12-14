@@ -10,6 +10,15 @@
  * rebuilds what changed, so starting the device again picks up an edit made
  * on the Mac. Calls, queries and logs go through the agent in the VM's desktop
  * session, which reaches the daemon's socket and files there.
+ *
+ * With `SIM_WINDOWS_BUILD=installed` the device runs the `test` build instead,
+ * made from the same checkout by the app's own Windows build and installed by
+ * its Setup.exe for the test account. The app then starts its bundled daemon
+ * and provider under the Bun it ships, which the source build never runs, so
+ * a fault in that Bun shows here. sim still runs the CLI, and removes the
+ * folder before and after the device, from source under the VM's Bun, since
+ * those are its own steps and not what a scenario tests. `takeFolderDown`,
+ * which a scenario tests, runs the app's own provider.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -54,22 +63,79 @@ export type ExplorerState = {
 const APP_PROCESSES = 'D:\\sia\\worktrees\\'
 
 /**
+ * The identities the app runs under from source and installed, which name its
+ * folder and its mount. They come from the committed example env files
+ * alone, since the VM's copy of the checkout has no gitignored file.
+ */
+const SOURCE_IDENTITY = desktopIdentity('dev', undefined, false)
+const INSTALLED_IDENTITY = desktopIdentity('test', undefined, false)
+
+/** The installed test build's executable, which the build names after the app without spaces. */
+const INSTALLED_EXE = `${INSTALLED_IDENTITY.appName.replace(/\s+/g, '')}.exe`
+
+/**
+ * Where Setup.exe installs the test build for the test account. Squirrel
+ * names the folder after the build's package id, the app's name without
+ * spaces and with `App` after it (`squirrelPackageName` in the desktop app's
+ * Windows build), so the beta's and the shipping app's folders never start
+ * with this path and sim never touches either.
+ */
+const INSTALL_ROOT = `C:\\Users\\${TEST_USER}\\AppData\\Local\\${INSTALLED_EXE.replace(/\.exe$/, '')}App`
+
+/** The Bun that builds an installed build, and the Bun it ships. */
+type Buns = { built: string; shipped: string }
+
+/** Which installed build the VM holds, by the key `installerKey` gives it. */
+const INSTALLED_KEY = `${GUEST.sessions}\\installed-test-app.key`
+
+/**
  * What every process a Windows device starts has in its command line, and
  * nothing else in the VM does. The app and the processes it starts name the
- * worktree they run from, and a program `holdOpen` starts names the
- * device's folder. The VM's desktop runs one device at a time under the
- * lease, so stopping a device stops everything matching either, including a
- * copy an earlier start or another checkout left running, which would
- * otherwise hold the app's single-instance lock, or a file open in the File
- * Explorer folder, which keeps the next device's start from removing that
- * folder.
+ * worktree they run from, or for the installed test build its install
+ * folder, and a program `holdOpen` starts names the device's folder. The
+ * VM's desktop runs one device at a time under the lease, so stopping a
+ * device stops everything matching any of the three, of either kind of
+ * device, including a copy an earlier start or another checkout left
+ * running, which would otherwise hold the app's single-instance lock, or a
+ * file open in the File Explorer folder, which keeps the next device's start
+ * from removing that folder.
  */
-const DEVICE_PROCESSES = [APP_PROCESSES, `${GUEST.sessions}\\`]
+const DEVICE_PROCESSES = [APP_PROCESSES, `${INSTALL_ROOT}\\`, `${GUEST.sessions}\\`]
 
 const LEASE_CONTEXT = `windows-${VM_NAME}`
 
-/** The identity the app runs under from source, which names its folder and its mount. */
-const IDENTITY = desktopIdentity('dev')
+/**
+ * Which build a new Windows device runs, from `SIM_WINDOWS_BUILD`: `source`,
+ * the default, or `installed`. `SIM_WINDOWS_RUNTIME` names the Bun version an
+ * installed build ships, such as `1.3.14`, and the VM's own Bun ships when it
+ * is unset. Null for a device run from source.
+ */
+export function windowsBuild(
+  env: Record<string, string | undefined> = process.env,
+): { bun: string | null } | null {
+  const build = env.SIM_WINDOWS_BUILD || 'source'
+  const bun = env.SIM_WINDOWS_RUNTIME || null
+  if (build !== 'source' && build !== 'installed') {
+    throw new Error(`SIM_WINDOWS_BUILD is source or installed, not ${build}`)
+  }
+  if (bun && !/^\d+\.\d+\.\d+$/.test(bun)) {
+    throw new Error(`SIM_WINDOWS_RUNTIME is a Bun version such as 1.4.4, not ${bun}`)
+  }
+  if (build === 'source') {
+    if (bun) {
+      throw new Error(
+        'SIM_WINDOWS_RUNTIME names the Bun an installed build ships, so it needs SIM_WINDOWS_BUILD=installed',
+      )
+    }
+    return null
+  }
+  return { bun }
+}
+
+/** Where a Bun version is kept in the VM to be shipped by an installed build. */
+function guestBun(version: string): string {
+  return `C:\\Tools\\bun-${version}\\bun.exe`
+}
 
 /** Why no Windows device can run on this machine, or null when one can. */
 export async function windowsUnavailable(): Promise<string | null> {
@@ -132,7 +198,7 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.For
 $A = [System.Windows.Automation.AutomationElement]
 $T = [System.Windows.Automation.ControlType]
 function AppWindows {
-  $pids = @(Get-Process electron -ErrorAction SilentlyContinue | ForEach-Object Id)
+  $pids = @(Get-Process $env:SIM_APP_PROCESS -ErrorAction SilentlyContinue | ForEach-Object Id)
   $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) |
     Where-Object { $pids -contains $_.Current.ProcessId }
 }
@@ -198,6 +264,63 @@ export class WindowsDevice implements Device {
     return `${this.dir}\\data`
   }
 
+  /** The installed build the device runs, or null when it runs from source. */
+  private get installed(): { bun: string | null } | null {
+    return this.session.state.devices[this.name]?.installed ?? null
+  }
+
+  private get identity() {
+    return this.installed ? INSTALLED_IDENTITY : SOURCE_IDENTITY
+  }
+
+  /** What every process of the app's own has in its command line. */
+  private get appProcesses(): string {
+    return this.installed ? `${INSTALL_ROOT}\\` : APP_PROCESSES
+  }
+
+  /** The installed build's version folder, `app-<version>`, which holds its executable and `resources`. */
+  private async installedAppDir(): Promise<string> {
+    const { names } = await this.host.agent<{ names: string[] }>('/file/list', {
+      path: INSTALL_ROOT,
+    })
+    const versions = names.filter((name) => name.startsWith('app-'))
+    if (versions.length !== 1) {
+      throw new Error(
+        `${INSTALL_ROOT} holds ${versions.length} versions of the test build, where sim installs one: ${versions.join(', ')}`,
+      )
+    }
+    return `${INSTALL_ROOT}\\${versions[0]}`
+  }
+
+  /**
+   * Whether the install folder holds one version with its executable. A
+   * removal cut short leaves the installed build's key behind, and the key
+   * alone would then skip the install on every start.
+   */
+  private async installedExeExists(): Promise<boolean> {
+    const dir = await this.installedAppDir().catch(() => null)
+    if (!dir) return false
+    const exe = await this.host.agent<{ exists: boolean }>('/stat', {
+      path: `${dir}\\${INSTALLED_EXE}`,
+    })
+    return exe.exists
+  }
+
+  /** The command that starts the app, with the folder it starts in. */
+  private async appCommand(): Promise<{ command: string[]; cwd: string }> {
+    if (this.installed) {
+      const dir = await this.installedAppDir()
+      return { command: [`${dir}\\${INSTALLED_EXE}`], cwd: dir }
+    }
+    return {
+      command: [
+        `${this.worktree}\\node_modules\\electron\\dist\\electron.exe`,
+        `${this.worktree}\\apps\\desktop`,
+      ],
+      cwd: `${this.worktree}\\apps\\desktop`,
+    }
+  }
+
   private get worktree(): string {
     const worktree = this.session.state.devices[this.name]?.target
     if (!worktree) throw new Error(`${this.name} has not started, so it has no worktree in the VM`)
@@ -209,7 +332,7 @@ export class WindowsDevice implements Device {
 
   /** The app's File Explorer folder, or a path inside it. */
   explorerPath(path = ''): string {
-    const folder = `${this.profile}\\${IDENTITY.domainDisplay}`
+    const folder = `${this.profile}\\${this.identity.domainDisplay}`
     return path ? `${folder}\\${path.replace(/\//g, '\\')}` : folder
   }
 
@@ -220,7 +343,7 @@ export class WindowsDevice implements Device {
    * the folder keeps Windows from letting it go.
    */
   private async removeFolder(): Promise<void> {
-    const out = await this.runRemove()
+    const out = await this.runRemove('source')
     // 2 leaves the folder at its name, which is deleted below.
     if (out.exitCode !== 0 && out.exitCode !== 2) {
       throw new Error(`Removing ${this.name}'s File Explorer folder failed: ${out.stderr.trim()}`)
@@ -234,18 +357,36 @@ export class WindowsDevice implements Device {
     }
   }
 
-  /** Runs the provider's `remove` on the File Explorer folder, as sign-out does. */
-  private runRemove(): Promise<{ exitCode: number; stderr: string }> {
+  /**
+   * Runs the provider's `remove` on the File Explorer folder, as sign-out
+   * does: the source one under the VM's Bun, or for an installed device the
+   * app's bundled one under the Bun it ships.
+   */
+  private async runRemove(
+    provider: 'source' | 'app',
+  ): Promise<{ exitCode: number; stderr: string }> {
+    const args = ['remove', this.explorerPath(), this.identity.domainId]
+    const env = { SIA_DATA_DIR: this.dataDir }
+    if (provider === 'app' && this.installed) {
+      const resources = `${await this.installedAppDir()}\\resources`
+      return this.host.agent('/exec', {
+        command: [
+          `${resources}\\${this.identity.appName} Sync.exe`,
+          `${resources}\\provider.js`,
+          ...args,
+        ],
+        cwd: resources,
+        env,
+      })
+    }
     return this.host.agent('/exec', {
       command: [
         GUEST.bun,
         `${this.worktree}\\apps\\desktop\\native\\windows\\provider\\main.ts`,
-        'remove',
-        this.explorerPath(),
-        IDENTITY.domainId,
+        ...args,
       ],
       cwd: this.worktree,
-      env: { SIA_DATA_DIR: this.dataDir },
+      env,
     })
   }
 
@@ -256,8 +397,8 @@ export class WindowsDevice implements Device {
    * its name.
    */
   async takeFolderDown(): Promise<number> {
-    await this.shutDown([APP_PROCESSES])
-    return (await this.runRemove()).exitCode
+    await this.shutDown([this.appProcesses])
+    return (await this.runRemove('app')).exitCode
   }
 
   /**
@@ -270,7 +411,7 @@ export class WindowsDevice implements Device {
     const { names } = await this.host.agent<{ names: string[] }>('/file/list', {
       path: this.profile,
     })
-    const folder = IDENTITY.domainDisplay
+    const folder = this.identity.domainDisplay
     return names.filter(
       (name) =>
         name.startsWith(folder) && /^( \(not uploaded( \d+)?\))?$/.test(name.slice(folder.length)),
@@ -290,6 +431,7 @@ export class WindowsDevice implements Device {
       '/exec',
       {
         command: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SIGN_OUT],
+        env: { SIM_APP_PROCESS: this.installed ? INSTALLED_EXE.replace(/\.exe$/, '') : 'electron' },
         timeoutMs: 90_000,
       },
       100_000,
@@ -312,7 +454,7 @@ export class WindowsDevice implements Device {
           GUEST.bun,
           '-e',
           `const { syncRootRegistered } = await import(${JSON.stringify(syncRoot)})
-console.log(syncRootRegistered(${JSON.stringify(IDENTITY.domainId)}))`,
+console.log(syncRootRegistered(${JSON.stringify(this.identity.domainId)}))`,
         ],
         cwd: this.worktree,
       },
@@ -370,14 +512,81 @@ console.log(syncRootRegistered(${JSON.stringify(IDENTITY.domainId)}))`,
   }
 
   /**
+   * The key of the installed build a commit makes with `buns`. The daemon is
+   * bundled into it, so the CLI's source is among its inputs, and so is the
+   * Bun that bundles it as well as the one it ships.
+   */
+  private installerKey(commit: string, buns: Buns): string {
+    const inputs = inputKey(commit, ['apps/cli', 'apps/desktop', 'packages', 'tsconfig.json'])
+    return `${installKey(commit)}-${inputs}-bun-${buns.shipped}-built-${buns.built}`
+  }
+
+  /**
+   * The Bun versions an installed build takes: `built`, the VM's own, which
+   * runs the build and bundles the daemon and the provider, and `shipped`,
+   * the one the device names or else the VM's. The VM's is read from it,
+   * since provisioning replaces that Bun in place.
+   */
+  private async buns(installed: { bun: string | null }): Promise<Buns> {
+    const built = (
+      await this.host.mustPs(`& ${psQuote(GUEST.bun)} --version`, "Reading the VM's Bun version")
+    ).trim()
+    if (!/^\d+\.\d+\.\d+/.test(built)) {
+      throw new Error(`The VM's Bun printed ${JSON.stringify(built)} for its version`)
+    }
+    return { built, shipped: installed.bun ?? built }
+  }
+
+  /** Where the test build's Windows build writes its Setup.exe in this worktree. */
+  private get installerDir(): string {
+    return `${this.worktree}\\apps\\desktop\\dist\\win32\\${this.identity.appName} installer`
+  }
+
+  /**
    * Installs and builds what changed since the last start, with a log under
    * the worktree's `.build-cache/windows-desktop`. A step whose inputs match
    * the key it stamped last time is skipped. On failure the log's tail is
-   * printed here.
+   * printed here. For an installed device the last step is the test build's
+   * Setup.exe, made without the build's own provider check, since running
+   * the provider on this PC is what the device's start checks.
    */
-  private async build(commit: string): Promise<void> {
+  private async build(commit: string, buns: Buns | null): Promise<void> {
     const install = installKey(commit)
     const build = `${install}-${inputKey(commit, ['apps/desktop', 'packages', 'tsconfig.json'])}`
+    const installed = this.installed
+    const runtime = installed?.bun ? guestBun(installed.bun) : null
+    const fetchRuntime =
+      installed?.bun && runtime
+        ? `
+# The Bun a build ships, fetched once into a folder of its own beside the VM's.
+if (-not (Test-Path ${psQuote(runtime)})) {
+  $tmp = Join-Path $env:TEMP 'sim-bun-${installed.bun}'
+  if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+  New-Item -ItemType Directory -Force $tmp | Out-Null
+  Invoke-WebRequest ${psQuote(`https://github.com/oven-sh/bun/releases/download/bun-v${installed.bun}/bun-windows-x64.zip`)} -OutFile "$tmp\\bun.zip" -UseBasicParsing
+  Expand-Archive "$tmp\\bun.zip" "$tmp\\bun" -Force
+  New-Item -ItemType Directory -Force (Split-Path ${psQuote(runtime)}) | Out-Null
+  # Copied under another name first, so a copy cut short is never taken as the Bun.
+  Copy-Item (Get-ChildItem "$tmp\\bun" -Recurse -Filter bun.exe | Select-Object -First 1).FullName ${psQuote(`${runtime}.part`)} -Force
+  Move-Item -Force ${psQuote(`${runtime}.part`)} ${psQuote(runtime)}
+  Remove-Item -Recurse -Force $tmp
+}`
+        : ''
+    // The Windows build bundles into apps/desktop/out, where a source device
+    // runs from, so the source build's stamp goes with it and the next source
+    // start bundles its own commit again. The installer's own stamp goes when
+    // its Setup.exe is gone, such as after dist was cleared, or the step
+    // would be skipped and the install find nothing to run.
+    const lastStep =
+      installed && buns
+        ? `if (-not (Test-Path ${psQuote(`${this.installerDir}\\*-setup.exe`)})) {
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cache 'installer.key')
+}
+Step 'installer' ${psQuote(this.installerKey(commit, buns))} {
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cache 'build.key')
+  & ${psQuote(GUEST.bun)} run --cwd apps/desktop build/win32.ts test ${runtime ? `--runtime ${psQuote(runtime)} ` : ''}--no-provider-check
+}`
+        : `Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop build }`
     const cache = `${this.worktree}\\.build-cache\\windows-desktop`
     const out = await this.host.ps(
       `
@@ -403,8 +612,8 @@ function Step($name, $key, [scriptblock]$run) {
 Step 'install' ${psQuote(install)} {
   & ${psQuote(GUEST.bun)} install --frozen-lockfile
   if (-not $LASTEXITCODE) { & ${psQuote(GUEST.bun)} node_modules\\electron\\install.js }
-}
-Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop build }`,
+}${fetchRuntime}
+${lastStep}`,
       30 * 60_000,
     )
     if (out.exitCode !== 0) {
@@ -413,6 +622,62 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
       )
     }
     for (const line of out.stdout.trim().split('\n')) console.log(`  ${this.name}: ${line.trim()}`)
+  }
+
+  /**
+   * Installs the test build `build` made, with its Setup.exe in the test
+   * account's session as a person would, unless the VM already holds that
+   * build. An earlier one is stopped and its folder deleted first, rather
+   * than uninstalled through Squirrel, since the app's own uninstall handler
+   * (`src/main/squirrel.ts` in the desktop app) leaves a command behind that
+   * deletes the package folder 20 seconds later, which would take the new
+   * install with it. Any copy of the app running once Setup.exe
+   * exits is stopped, since the device starts its own with the session's
+   * environment.
+   */
+  private async install(commit: string, buns: Buns): Promise<void> {
+    const key = this.installerKey(commit, buns)
+    const current = await this.host.agent<{ text: string }>('/read', { path: INSTALLED_KEY })
+    if (current.text.trim() === key && (await this.installedExeExists())) return
+    const started = Date.now()
+    await this.host.agent('/file/remove', { path: INSTALLED_KEY }).catch(() => {})
+    await killDeviceProcesses(this.host, [`${INSTALL_ROOT}\\`])
+    const installer = this.installerDir
+    const out = await this.host.agent<{ exitCode: number; stdout: string; stderr: string }>(
+      '/exec',
+      {
+        command: [
+          'powershell.exe',
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'
+if (Test-Path $env:SIM_INSTALL_ROOT) { Remove-Item -Recurse -Force $env:SIM_INSTALL_ROOT }
+$setup = Get-ChildItem (Join-Path $env:SIM_INSTALLER '*-setup.exe') | Select-Object -First 1
+if (-not $setup) { throw "No Setup.exe in $env:SIM_INSTALLER" }
+# WaitForExit waits for Setup.exe alone. Start-Process -Wait would also wait
+# for any process it started, such as the app, which runs until stopped.
+$p = Start-Process -FilePath $setup.FullName -ArgumentList '--silent' -PassThru
+$p.WaitForExit()
+if ($p.ExitCode) {
+  $log = Join-Path $env:LOCALAPPDATA 'SquirrelTemp\\Squirrel-Install.log'
+  throw "Setup.exe exited with $($p.ExitCode): $(Get-Content $log -Tail 20 -ErrorAction SilentlyContinue)"
+}`,
+        ],
+        env: { SIM_INSTALL_ROOT: INSTALL_ROOT, SIM_INSTALLER: installer },
+        timeoutMs: 5 * 60_000,
+      },
+      5 * 60_000 + 10_000,
+    )
+    if (out.exitCode !== 0) {
+      throw new Error(`Installing the test build in ${VM_NAME} failed: ${out.stderr.trim()}`)
+    }
+    await killDeviceProcesses(this.host, [`${INSTALL_ROOT}\\`])
+    await this.host.agent('/file/write', {
+      path: INSTALLED_KEY,
+      base64: Buffer.from(key).toString('base64'),
+    })
+    console.log(`  ${this.name}: installed ${((Date.now() - started) / 1000).toFixed(1)}s`)
   }
 
   private async vmNetworkUrl(): Promise<string> {
@@ -453,7 +718,10 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
         `Clearing ${this.name}'s folder`,
       )
     }
-    await this.build(commit)
+    const installed = this.installed
+    const buns = installed ? await this.buns(installed) : null
+    await this.build(commit, buns)
+    if (buns) await this.install(commit, buns)
     // After the build, since the provider that removes the File Explorer
     // folder runs from the worktree's source.
     if (first) {
@@ -464,21 +732,7 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
     }
     const served = await this.servings()
     if (!(await this.hasAccount())) await this.cli('connect')
-    await this.host.agent('/spawn', {
-      key: this.name,
-      command: [
-        `${worktree}\\node_modules\\electron\\dist\\electron.exe`,
-        `${worktree}\\apps\\desktop`,
-      ],
-      cwd: `${worktree}\\apps\\desktop`,
-      env: {
-        ...this.env(networkUrl),
-        SIA_DAEMON_SCRIPT: `${worktree}\\apps\\cli\\src\\index.ts`,
-        SIA_DAEMON_RUNTIME: GUEST.bun,
-        ...this.appEnv,
-      },
-      log: `${this.dir}\\electron.log`,
-    })
+    await this.launch(networkUrl)
     await waitFor(
       `${this.name} daemon to answer`,
       () => this.ipc('ping', {}, 2_000).then(() => true),
@@ -518,6 +772,26 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
   }
 
   /**
+   * Starts the app with the device's environment. An installed build starts
+   * its bundled daemon under the Bun it ships, which is what it is run to
+   * test, so only the source build is pointed at the daemon's source.
+   */
+  private async launch(networkUrl: string): Promise<void> {
+    const daemon = this.installed
+      ? {}
+      : {
+          SIA_DAEMON_SCRIPT: `${this.worktree}\\apps\\cli\\src\\index.ts`,
+          SIA_DAEMON_RUNTIME: GUEST.bun,
+        }
+    await this.host.agent('/spawn', {
+      key: this.name,
+      ...(await this.appCommand()),
+      env: { ...this.env(networkUrl), ...daemon, ...this.appEnv },
+      log: `${this.dir}\\electron.log`,
+    })
+  }
+
+  /**
    * Opens the app's main window the way launching it again does: the second
    * copy hands over to the running one, which shows the window, and exits.
    * An app started with an account shows only its tray icon until asked.
@@ -525,14 +799,7 @@ Step 'build' ${psQuote(build)} { & ${psQuote(GUEST.bun)} run --cwd apps/desktop 
   async openWindow(): Promise<void> {
     if (!(await this.isRunning()))
       throw new Error(`${this.name} is not running, so it has no window to open`)
-    await this.host.agent('/spawn', {
-      key: `${this.name}:open`,
-      command: [
-        `${this.worktree}\\node_modules\\electron\\dist\\electron.exe`,
-        `${this.worktree}\\apps\\desktop`,
-      ],
-      cwd: `${this.worktree}\\apps\\desktop`,
-    })
+    await this.host.agent('/spawn', { key: `${this.name}:open`, ...(await this.appCommand()) })
   }
 
   private ipc(
@@ -1009,6 +1276,9 @@ while ((Get-Date) -lt $end) { [System.Windows.Forms.Application]::DoEvents(); St
    * the folder before that goes nowhere, or to a daemon that does not yet
    * record what File Explorer holds. The daemon keeps the folder it was told
    * of across a restart, so that alone says nothing about this provider.
+   * A provider that cannot start, such as one whose Bun cannot compile its C
+   * shim, leaves the app and its daemon running with no folder, and only the
+   * provider's log says why, so a timeout carries its last lines.
    */
   async waitForFolder(served: number, timeoutMs = 60_000): Promise<void> {
     await waitFor(
@@ -1016,7 +1286,12 @@ while ((Get-Date) -lt $end) { [System.Windows.Forms.Application]::DoEvents(); St
       async () =>
         (await this.call('settings.getMount')) !== null && (await this.servings()) > served,
       { timeoutMs, intervalMs: 500 },
-    )
+    ).catch(async (e: unknown) => {
+      const log = await this.providerLog(30).catch(() => '(unreadable)')
+      throw new Error(
+        `${e instanceof Error ? e.message : String(e)}\nprovider.log:\n${log.trim() || '(empty)'}`,
+      )
+    })
   }
 
   /** The provider's log, beside the daemon's, which says what it did with the folder. */

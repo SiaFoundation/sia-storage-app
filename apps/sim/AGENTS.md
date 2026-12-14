@@ -64,13 +64,13 @@ comes from Metro, so a JS change needs no rebuild, and `device stop` and
 
 ## Devices
 
-| Kind      | What runs                                                           | Needs                                                                      |
-| --------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `cli`     | a CLI daemon from source, which is also the desktop app's daemon    | nothing                                                                    |
-| `ios`     | the mobile debug build on its own iOS simulator                     | `bun run mobile:dev:ios:simulator -- --no-run` once                        |
-| `android` | the mobile debug build on its own emulator                          | `bun run mobile:dev:android:emulator -- --no-run` once, and a system image |
-| `desktop` | the installed desktop test build on this Mac, and its Finder folder | macOS, and `bun run desktop:package test` once                             |
-| `windows` | the desktop app from this checkout's source in a Windows 11 VM      | Parallels Desktop Pro, and `bun sim windows create <iso>` once             |
+| Kind      | What runs                                                                                                                           | Needs                                                                      |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `cli`     | a CLI daemon from source, which is also the desktop app's daemon                                                                    | nothing                                                                    |
+| `ios`     | the mobile debug build on its own iOS simulator                                                                                     | `bun run mobile:dev:ios:simulator -- --no-run` once                        |
+| `android` | the mobile debug build on its own emulator                                                                                          | `bun run mobile:dev:android:emulator -- --no-run` once, and a system image |
+| `desktop` | the installed desktop test build on this Mac, and its Finder folder                                                                 | macOS, and `bun run desktop:package test` once                             |
+| `windows` | the desktop app in a Windows 11 VM, from this checkout's source or, with `SIM_WINDOWS_BUILD=installed`, built and installed from it | Parallels Desktop Pro, and `bun sim windows create <iso>` once             |
 
 Phones load JavaScript from one Metro server per checkout, so a JS change needs
 no rebuild. A native change needs the build command again. Simulators and
@@ -186,6 +186,26 @@ holds the VM. Handing a device back deletes its folder in the VM, so a failed
 run first copies the app's, the daemon's and the provider's logs, a copy of
 the app's database, an `explorer.json` of the folder and a screenshot into
 the device's directory in the session.
+
+A Windows device added while `SIM_WINDOWS_BUILD=installed` is set runs the
+installed test build instead, so `SIM_WINDOWS_BUILD=installed bun sim run
+windows/` runs the same scenarios on it. The start sends the checkout and
+installs its dependencies as a source device's start does, then builds the
+`test` app's Setup.exe from it with the app's own Windows build, unsigned, and
+installs it for the VM's test account, replacing any test build installed
+earlier. The app then runs its bundled daemon and provider under the Bun it
+ships, which a source build never runs. `SIM_WINDOWS_RUNTIME=1.3.14` ships
+that Bun version instead of the VM's own, which the start downloads once, to
+try a build with an older or newer Bun. The installer is built again only when
+the app's, the CLI's or the packages' code, the lockfile, the Bun it ships or
+the VM's own Bun, which bundles it, changes, and installed again only when the
+VM holds a different one or its install folder has lost the app, so a start
+after such a change builds and installs first and later starts do not. Its
+folder in File Explorer is the test build's, `Sia Storage Test`. Installed and
+source devices share the VM's one lease, and either kind stops whatever the
+other left running. sim touches only the test build, never the beta or the
+shipping app. This mode covers neither the real signing, since the build is
+unsigned, nor updates from GitHub releases.
 
 ### The Windows VM
 
