@@ -169,6 +169,25 @@ describe('the Windows folder provider, as the app runs it', () => {
     expect(recorded()[2].args).toEqual([folder, 'sia-dev'])
   })
 
+  it('removes a folder this launch never served when signing out with its config', async () => {
+    const platform = createWindowsIntegration()
+
+    await platform.stop({ remove: true, config })
+
+    expect(platform.status()).toBe('absent')
+    expect(modes()).toEqual(['remove'])
+    expect(recorded()[0].args).toEqual([folder, 'sia-dev'])
+  })
+
+  it('reports an error when removing a folder this launch never served fails, so the wipe is held', async () => {
+    writeFileSync(fails('remove'), '')
+    const platform = createWindowsIntegration()
+
+    await platform.stop({ remove: true, config })
+
+    expect(platform.status()).toBe('error')
+  })
+
   it('keeps the folder before a reset, since its next rebuild keeps what has not uploaded', async () => {
     expect(await createWindowsIntegration().discard(config.domainId)).toBe(false)
     expect(readFileSync(runs, 'utf8')).toBe('')

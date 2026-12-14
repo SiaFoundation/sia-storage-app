@@ -45,10 +45,9 @@ export type ShellPaths = {
 export type StartOptions = {
   /**
    * Register again when the helper fails, as `start` does when a register does
-   * not stick. Only for a `start` nothing waits on: launch awaits `start`
-   * before it watches the daemon, and each failed register can take the
-   * helper's whole 20s timeout, so retrying there would leave a daemon that
-   * dies early unrevived.
+   * not stick. Only the remount after the daemon comes back asks for it. A
+   * failed register can take the helper's whole 20s timeout, and each retry
+   * keeps the folder `starting` that much longer before it shows the error.
    */
   retryFailed?: boolean
 }
@@ -56,6 +55,13 @@ export type StartOptions = {
 export type StopOptions = {
   /** Sign-out: take the mount away and have the system delete its copy. */
   remove?: boolean
+  /**
+   * With `remove`, the mount to remove when this launch has not started one.
+   * The app starts the mount only once it has an account, and an account
+   * whose daemon never answered leaves it unstarted while a folder from an
+   * earlier launch is still registered.
+   */
+  config?: ShellConfig
 }
 
 export interface PlatformIntegration {

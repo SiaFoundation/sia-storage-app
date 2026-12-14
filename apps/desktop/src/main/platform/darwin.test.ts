@@ -16,6 +16,7 @@ import { join } from 'node:path'
 const calls: string[][] = []
 let fails = false
 let listFails = false
+let unregisterFails = false
 /** How many registers the helper fails before it succeeds. */
 let registerFailures = 0
 /** Set, each register waits on it, so a test can quit while one runs. */
@@ -39,6 +40,7 @@ mock.module('./agent', () => ({
       throw new Error('helper refused')
     }
     if (listFails && args[0] === 'list') throw new Error('helper refused')
+    if (unregisterFails && args[0] === 'unregister') throw new Error('helper refused')
     // start() re-reads the list to confirm the registration stuck.
     if (args[0] === 'list') return { ok: true, domains: listAnswers.shift() ?? ['sia-dev'] }
     return { ok: true }
@@ -83,6 +85,47 @@ describe('stopping the mount', () => {
 
     expect(await platform.discard('sia-dev')).toBe(true)
     expect(calls).toEqual([['unregister', 'sia-dev']])
+  })
+
+  it('removes a domain this launch never registered when signing out with its config, if the system lists it', async () => {
+    const platform = createDarwinIntegration()
+    listAnswers = [['sia-dev']]
+
+    await platform.stop({ remove: true, config })
+
+    expect(calls).toEqual([['list'], ['unregister', 'sia-dev']])
+    expect(platform.status()).toBe('absent')
+  })
+
+  it('runs no unregister for a domain the system does not list', async () => {
+    const platform = createDarwinIntegration()
+    listAnswers = [[]]
+
+    await platform.stop({ remove: true, config })
+
+    expect(calls).toEqual([['list']])
+    expect(platform.status()).toBe('absent')
+  })
+
+  it('reports an error when it cannot ask whether a domain this launch never registered is listed, so the wipe is held', async () => {
+    const platform = createDarwinIntegration()
+    fails = true
+
+    await platform.stop({ remove: true, config })
+
+    expect(platform.status()).toBe('error')
+  })
+
+  it('reports an error when the helper refuses to remove a listed domain this launch never registered, so the wipe is held', async () => {
+    const platform = createDarwinIntegration()
+    listAnswers = [['sia-dev']]
+    unregisterFails = true
+
+    await platform.stop({ remove: true, config })
+    unregisterFails = false
+
+    expect(calls).toEqual([['list'], ['unregister', 'sia-dev']])
+    expect(platform.status()).toBe('error')
   })
 
   it('still reports the mount when the helper refuses, so the wipe is held', async () => {

@@ -203,6 +203,26 @@ describe('taking the folder down', () => {
     },
   )
 
+  it('deletes the empty folder of an account with no files when it unregisters it', () => {
+    rmSync(root(), { recursive: true })
+    mkdirSync(root())
+
+    expect(teardown(root(), sync)).toBe('done')
+
+    expect(registered).toBe(false)
+    expect(readdirSync(base)).toEqual([])
+  })
+
+  it("leaves an empty folder that is not registered and has no record, which may be the user's", () => {
+    rmSync(root(), { recursive: true })
+    mkdirSync(root())
+    registered = false
+
+    expect(teardown(root(), sync)).toBe('done')
+
+    expect(readdirSync(root())).toEqual([])
+  })
+
   it("leaves a folder of the user's own alone, which is not registered and has no record", () => {
     registered = false
 
@@ -306,19 +326,50 @@ describe('taking the folder down', () => {
     expect(readdirSync(join(base, 'Sia Storage (not uploaded)'))).toEqual(['never sent.txt'])
   })
 
-  it('leaves an empty folder a terminal is in at its name, with no record', () => {
+  /**
+   * Has Windows refuse to delete the folder itself the first `times` times,
+   * as it can for a few seconds after the sync root is unregistered, and
+   * skips the waits between tries. Answers how many tries there were.
+   */
+  const refuseRoot = (times: number, run: () => void): number => {
     const real = fs.rmdirSync
-    spyOn(fs, 'rmdirSync').mockImplementation(((path: string) => {
-      if (path === root()) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+    let tries = 0
+    const rmdir = spyOn(fs, 'rmdirSync').mockImplementation(((path: string) => {
+      if (path === root() && ++tries <= times) {
+        throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      }
       return real(path)
     }) as typeof fs.rmdirSync)
-
+    const sleep = spyOn(Bun, 'sleepSync').mockImplementation(() => {})
     try {
-      expect(teardown(root(), sync)).toBe('done')
+      run()
     } finally {
-      ;(fs.rmdirSync as unknown as { mockRestore: () => void }).mockRestore()
+      rmdir.mockRestore()
+      sleep.mockRestore()
     }
+    return tries
+  }
 
+  it('leaves an empty folder a terminal is in at its name, with no record', () => {
+    const tries = refuseRoot(Infinity, () => expect(teardown(root(), sync)).toBe('done'))
+
+    expect(tries).toBe(8)
     expect(readdirSync(root())).toEqual([])
+  })
+
+  it('deletes the emptied folder once Windows stops refusing it just after the unregister', () => {
+    refuseRoot(3, () => expect(teardown(root(), sync)).toBe('done'))
+
+    expect(readdirSync(base)).toEqual([])
+  })
+
+  it('deletes the empty folder of an account with no files once Windows stops refusing it', () => {
+    rmSync(root(), { recursive: true })
+    mkdirSync(root())
+
+    refuseRoot(3, () => expect(teardown(root(), sync)).toBe('done'))
+
+    expect(registered).toBe(false)
+    expect(readdirSync(base)).toEqual([])
   })
 })

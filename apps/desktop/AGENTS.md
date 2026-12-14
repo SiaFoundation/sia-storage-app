@@ -66,8 +66,10 @@ New surface goes in TypeScript.
 ## The Windows folder
 
 On Windows the folder in File Explorer is a Cloud Files sync root, and Windows
-loads nothing to serve one, so the app runs a provider process of its own for
-as long as it runs (`src/main/platform/win32.ts`). The provider is a Bun
+loads nothing to serve one, so the app runs a provider process of its own
+while it runs with an account (`src/main/platform/win32.ts`). A launch with no
+account starts none, and runs the provider's `remove` once instead, which
+takes down a folder an earlier launch left. The provider is a Bun
 program in `native/windows/provider`, run under the daemon's runtime. It
 reaches Windows through Bun's FFI and a C shim Bun compiles when it connects,
 so it has no native build step. It calls `app.provider` on the daemon's provider

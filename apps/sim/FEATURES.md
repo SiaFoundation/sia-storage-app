@@ -422,7 +422,8 @@ bun sim device expect phone --label Menu
   `windows/save-while-reading`, `windows/save-while-sending-keeps-the-save`,
   `windows/large-file-read-writes-it-once`,
   `windows/sign-out-waits-on-an-open-file`,
-  `windows/sign-out-removes-a-large-folder`
+  `windows/sign-out-removes-a-large-folder`,
+  `windows/signed-out-pc-has-no-folder`
 - Windows: `bun sim up --cli laptop --windows win` runs the app in the VM with
   its folder. A scenario's `explorer*` calls are file operations made there,
   which reach the provider through Windows' Cloud Files. Only Windows devices
