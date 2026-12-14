@@ -129,10 +129,13 @@ uninstalling runs it with `--squirrel-uninstall`, which `src/main/squirrel.ts`
 handles without starting the app: once Squirrel has stopped the app, the
 daemon and the provider, it has the provider take the File Explorer folder
 down, since files left at its name with no sync root registered make the next
-install's provider refuse the folder as taken. The uninstall also deletes
-the library 20 seconds later, which signs the PC out, unless a CLI daemon is
-running on it by then or the File Explorer folder is still there without
-the provider's teardown record, the rules signing out follows. The shipping app
+install's provider refuse the folder as taken. Squirrel gives that run 10
+seconds, which a large library's teardown outlasts, so a hidden command
+finishes it 20 seconds later from a copy of the runtime and the provider in
+the temporary folder. The same command deletes the library, which signs
+the PC out, unless a CLI daemon is running on it by then or the File
+Explorer folder is still there without the provider's teardown record, the
+rules signing out follows. The shipping app
 shares `~/.sia` with the CLI, so files added with the CLI that had not
 uploaded go with it, while the folder's own stay with the teardown. Each
 context's Squirrel package id ends in `App`, because Squirrel takes every

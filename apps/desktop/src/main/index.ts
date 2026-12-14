@@ -11,7 +11,8 @@
 
 import { app, shell } from 'electron'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 import { registerBridge } from './bridge'
 import { type DesktopConfig, desktopConfig } from './config'
 import { buildVariant, dataDir } from './paths'
@@ -38,12 +39,13 @@ import {
   windowChrome,
 } from './platform'
 import type { ShellConfig, StopOptions } from './platform/types'
-import { folderFor, removeFolder } from './platform/win32'
+import { folderFor, providerScriptPath, removeFolder } from './platform/win32'
 import { createRemount } from './remount'
 import { createSignedInFolder, type SignedInFolder } from './signedInFolder'
 import { call, DaemonStream } from './rpc'
 import { receiveShareRequest } from './share'
 import {
+  copyRemover,
   removePackageLaterScript,
   runSquirrelEvent,
   runToExit,
@@ -124,6 +126,28 @@ async function handleSquirrelEvent(
   }
   const config = desktopConfig()
   const settingsUrl = loginItemSettingsUrl()
+  const runtime = daemonRuntime(config)
+  const script = providerScriptPath(app.getAppPath(), config.provider)
+  const folder = folderFor(config)
+  // In the temporary folder, since Squirrel stops every process started from
+  // a path beginning with the package folder's, and deletes that folder.
+  const copyDir = join(tmpdir(), `${basename(installed.root)}-remover`)
+  const remover = {
+    dir: copyDir,
+    runtime: join(copyDir, basename(runtime)),
+    script: join(copyDir, basename(script)),
+    folder,
+    mountId: config.domainId,
+    dataDir: dataDir(),
+  }
+  // SIA_DATA_DIR set for the uninstall can name a folder holding more
+  // than the library, so that one is kept.
+  const later = removePackageLaterScript(installed.root, {
+    alsoRemove: [app.getPath('userData')],
+    removeIfEmpty: [folder],
+    library: process.env.SIA_DATA_DIR ? undefined : { path: dataDir(), folder },
+    remover,
+  })
   await runSquirrelEvent(event, installed, {
     update: (args) => runToExit(installed.updateExe, args),
     removeLoginItem: () => {
@@ -133,22 +157,17 @@ async function handleSquirrelEvent(
       removeFolder(
         {
           shellSocket: createPlatformIntegration().shellPaths(config).shellSocket,
-          runtime: daemonRuntime(config),
+          runtime,
           domainId: config.domainId,
           displayName: config.displayName,
         },
         Math.max(MIN_REMOVE_MS, UNINSTALL_DEADLINE_MS - process.uptime() * 1000),
       ),
     removePackageLater: async () => {
-      // SIA_DATA_DIR set for the uninstall can name a folder holding more
-      // than the library, so that one is kept.
-      const folder = folderFor(config)
-      const script = removePackageLaterScript(installed.root, {
-        alsoRemove: [app.getPath('userData')],
-        removeIfEmpty: [folder],
-        library: process.env.SIA_DATA_DIR ? undefined : { path: dataDir(), folder },
-      })
-      if (script) await powershell(script)
+      if (later) await powershell(later)
+    },
+    copyRemover: async () => {
+      if (later) await copyRemover(runtime, script, copyDir)
     },
   })
 }
@@ -157,12 +176,13 @@ const powershell = (script: string) =>
   runToExit('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
 
 /**
- * Squirrel kills the uninstall run 10 seconds after starting it, and a run it
- * kills leaves the provider it started running from the package folder. So
- * the folder's removal ends a second before that, counted from this process's
- * start, which Electron's own startup and the steps before it have used part
- * of. A removal cut short leaves its record in the folder, which a later
- * install's provider goes on from.
+ * Squirrel kills the uninstall run 10 seconds after starting it. The folder's
+ * removal is ended once it goes quiet for what is left of the first 9 of
+ * those, counted from this process's start, which Electron's own startup and
+ * the steps before it have used part of, so the run has a second to end the
+ * provider and exit on its own. A removal that keeps printing runs until
+ * Squirrel's kill, and leaves its record in the folder for the copy
+ * `copyRemover` makes to go on from.
  */
 const UNINSTALL_DEADLINE_MS = 9_000
 const MIN_REMOVE_MS = 1_000

@@ -16,7 +16,7 @@
 
 import { app } from 'electron'
 import { type ChildProcess, spawn } from 'node:child_process'
-import { closeSync, openSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { desktopConfig } from '../config'
@@ -82,6 +82,9 @@ export const folderFor = (config: Pick<ShellConfig, 'displayName'>) =>
 
 /** Starts the provider in one of its modes, with its errors going to its log. */
 function runProvider(config: ShellConfig, mode: 'serve' | 'remove', args: string[]): ChildProcess {
+  // An uninstall of an app that was never opened runs `remove` before the
+  // daemon has made the data directory.
+  mkdirSync(dirname(providerLogPath()), { recursive: true })
   const logFd = openSync(providerLogPath(), 'a')
   const child = spawn(
     config.runtime,
