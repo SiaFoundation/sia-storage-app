@@ -36,9 +36,10 @@ import {
   loginItemSettingsUrl,
   windowChrome,
 } from './platform'
-import type { StopOptions } from './platform/types'
+import type { ShellConfig, StopOptions } from './platform/types'
 import { folderFor, removeFolder } from './platform/win32'
 import { createRemount } from './remount'
+import { createSignedInFolder, type SignedInFolder } from './signedInFolder'
 import { call, DaemonStream } from './rpc'
 import { receiveShareRequest } from './share'
 import {
@@ -213,6 +214,14 @@ if (squirrel) {
   const loginItem = createAppLoginItem()
   let changes: DaemonStream | null = null
   let spawn: DaemonSpawn | null = null
+  /** The file manager folder this app serves, set at startup. Sign-out removes it by this. */
+  let folderConfig: ShellConfig | null = null
+  /**
+   * A launch with no account removes the folder an earlier launch left: an
+   * empty one an earlier build registered while signed out, or on Windows
+   * one whose sign-out teardown waited on a file a program held open.
+   */
+  let folder: SignedInFolder | null = null
   let quitting: Promise<void> | null = null
 
   /**
@@ -261,6 +270,10 @@ if (squirrel) {
   async function teardown(opts?: StopOptions): Promise<void> {
     changes?.stop()
     destroyTray()
+    // On Windows the clear runs the provider's `remove`, which goes on after
+    // the app exits and would race the next launch's provider, or a sign-out's
+    // removal, on the same folder.
+    await folder?.removal()
     // The mount goes first. Stopping the daemon while the domain is still up
     // would leave Finder holding a live folder over nothing.
     await platform.stop(opts)
@@ -280,7 +293,7 @@ if (squirrel) {
     // Assigned to `quitting` like the before-quit path: `reviveDaemon` checks
     // it, and a revive already awaiting its reachability probe would otherwise
     // resume mid-teardown and respawn the daemon while the wipe runs.
-    quitting = teardown({ remove: true }).catch((e) =>
+    quitting = teardown({ remove: true, config: folderConfig ?? undefined }).catch((e) =>
       log.error('app', 'sign_out_failed', { error: e as Error }),
     )
     await quitting
@@ -407,6 +420,7 @@ if (squirrel) {
         domainId: config.domainId,
         displayName: config.displayName,
       }
+      folderConfig = shell
       // A source build and an installed one each pick these for themselves, so
       // a mismatch here is how the extension ends up served by the wrong daemon.
       log.info('app', 'library', { path: dataDir() })
@@ -435,6 +449,15 @@ if (squirrel) {
       if (hadSocket && attached === 'unreachable') {
         log.error('app', 'stale_provider_socket', { socket: shellSocket })
       }
+      const accountState = () => Daemon.awaitAccountState(() => quitting !== null || gaveUp)
+      const signedInFolder = createSignedInFolder({
+        platform,
+        shell,
+        quitting: () => quitting !== null,
+        accountState,
+        onStarted: recordMount,
+      })
+      folder = signedInFolder
       // Sign-out relaunches into this path. Without the check the user lands
       // at a bare menu bar and has to find the tray icon to reach sign-in. A
       // login launch with no account stays in the menu bar rather than put
@@ -445,19 +468,11 @@ if (squirrel) {
       // ends without an answer only on quit, or when the app gives up
       // restarting a daemon that keeps dying, and the window then opens on
       // the status view, which says it is not running.
-      void Daemon.awaitAccountState(() => quitting !== null || gaveUp).then((has) => {
+      void accountState().then((has) => {
+        if (has === true) void signedInFolder.start()
+        if (has === false) signedInFolder.clear()
         if (has !== true && !quitting && !openedAtLogin) showMainWindow()
       })
-
-      try {
-        await platform.start(shell)
-        log.info('mount', 'state', { state: platform.status() })
-        await recordMount()
-      } catch (e) {
-        // A missing shell is not fatal: the tray and the window still work, and
-        // the status surface reads the mount state itself through `shellStatus`.
-        log.error('mount', 'unavailable', { error: e as Error })
-      }
 
       // Without it a daemon that crashed and was revived leaves Finder saying
       // "Sia Storage isn't running" over a working daemon until the next launch.
@@ -484,7 +499,10 @@ if (squirrel) {
           broadcast('change', event)
           // A sign-in is a connection change, and the first one on this Mac
           // is when the login item default applies.
-          if (event.scope === 'connection') void loginItem?.applyDefault(Daemon.hasAccount)
+          if (event.scope === 'connection') {
+            void loginItem?.applyDefault(Daemon.hasAccount)
+            signedInFolder.startIfSignedIn()
+          }
         },
         (message) => broadcast('cache', message),
         () => {
@@ -499,6 +517,7 @@ if (squirrel) {
           // where a sign-in finishing before the stream subscribed sent its
           // connection event to no one.
           void loginItem?.applyDefault(Daemon.hasAccount)
+          signedInFolder.startIfSignedIn()
           // Every connect, the first included. The popover polls on this scope
           // for the extension's warm pass, which a daemon coming back starts,
           // and the window asks again whether there is an account, since what
@@ -506,13 +525,17 @@ if (squirrel) {
           // answer, and a daemon that came up before the stream first tried it
           // shows no drop.
           broadcast('change', { event: 'change', scope: 'connection' })
-          // Again on every connect: at launch the daemon can still be
+          // Recorded on every connect: at launch the daemon can still be
           // migrating after an update and miss the first call, and a daemon
-          // restarted under a new library has none recorded. After the
-          // register, which leaves no mount to record while it runs.
+          // restarted under a new library has none recorded. A daemon that
+          // went away gets the folder registered again first, since the
+          // register leaves no mount to record while it runs. A launch with
+          // no account has started no folder to register.
           if (daemonWentAway) {
             daemonWentAway = false
-            void remount().then(recordMount)
+            void signedInFolder.registered().then(async (up) => {
+              if (up) await remount().then(recordMount)
+            })
           } else {
             void recordMount()
           }

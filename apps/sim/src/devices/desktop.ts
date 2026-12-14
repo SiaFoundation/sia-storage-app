@@ -474,6 +474,8 @@ export class DesktopDevice extends CliDevice {
       throw new Error(`open ${this.identity.appName} failed: ${opened.stderr.toString().trim()}`)
     }
     await waitFor(`${this.name} daemon to answer`, () => this.ping(), { timeoutMs: 60_000 })
+    // The app adds its Finder folder only once it has an account.
+    if (!existsSync(this.paths.secretsPath)) return
     const mount = await waitFor(
       `${this.name}'s Finder folder`,
       () => findMount(this.identity.domainDisplay),
@@ -494,6 +496,11 @@ export class DesktopDevice extends CliDevice {
         folderTimeoutMessage(this.identity.appName, this.appLogSince(logStart), this.paths.dataDir),
       )
     })
+  }
+
+  /** Whether the app's Finder folder is mounted. */
+  hasFinderFolder(): boolean {
+    return findMount(this.identity.domainDisplay) !== null
   }
 
   private appLogSize(): number {
@@ -719,12 +726,14 @@ export class DesktopDevice extends CliDevice {
    * An image of each open window's page, and the Finder folder's top level as
    * text: each entry with what Finder shows for it. A screenshot of Finder
    * itself would carry the person's sidebar and other folders, so there is none.
+   * A signed-out app has no Finder folder, and so no listing.
    */
   async captureMore(dir: string): Promise<void> {
     const ui = this.ui()
     for (const window of await ui.windowNames().catch(() => [])) {
       await ui.capture(window, join(dir, `${window}.png`)).catch(() => {})
     }
+    if (!this.hasFinderFolder()) return
     const entries = this.finderList().map((name) => {
       try {
         return { name, ...this.finderState(name) }

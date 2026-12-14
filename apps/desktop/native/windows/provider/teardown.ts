@@ -26,8 +26,9 @@
  * left alone. Asking whether it is the app's sync root runs PowerShell, which
  * a PC can block. A missing or empty folder has nothing of the library to
  * delete, so it is settled whatever the answer, which is asked only to
- * unregister it. The record is in the folder, not the data directory,
- * since signing out deletes what the data directory holds. A file or folder
+ * unregister it, and an empty one it unregisters is deleted. The record is
+ * in the folder, not the data directory, since signing out deletes what the
+ * data directory holds. A file or folder
  * of the user's by the record's name lacks the record's key, so it is never
  * read as a teardown, and sign-out moves it aside within the folder before
  * writing the record, since Windows will not rename a file over a folder.
@@ -181,16 +182,36 @@ function clearAside(root: string): void {
   }
 }
 
+/** Tries to delete the empty folder at `root` this many times, this far apart. */
+const RMDIR_TRIES = 8
+const RMDIR_WAIT_MS = 250
+
+/**
+ * Deletes the empty folder at `root` once its sync root is unregistered.
+ * Windows can refuse that briefly while it lets go of the sync root, and with
+ * no record left nothing deletes the folder later, so it is tried for up to
+ * 1.75 seconds. Nothing is printed meanwhile, and the app ends a removal that
+ * stays quiet for its limit, which sim cuts to 3 seconds. A terminal in the
+ * folder refuses it for good, and `serve` takes an empty folder as it is.
+ */
+function removeRoot(root: string): void {
+  for (let n = 1; ; n++) {
+    try {
+      rmdirSync(root)
+      return
+    } catch {
+      if (n === RMDIR_TRIES) return
+      Bun.sleepSync(RMDIR_WAIT_MS)
+    }
+  }
+}
+
 /** Goes on after the sync root is unregistered, as the header says. */
 function finish(root: string, listed: Listed): 'done' | 'pending' {
   const left = clear(root, listed)
   if (!left && readdirSync(root).every((name) => name === TEARDOWN_RECORD)) {
     rmSync(recordOf(root))
-    try {
-      rmdirSync(root)
-    } catch {
-      // A terminal is in it. `serve` takes an empty folder as it is.
-    }
+    removeRoot(root)
     return 'done'
   }
   let aside: string
@@ -221,13 +242,22 @@ export function teardown(
   const recorded = existsSync(root) ? read(root) : null
   if (!begin && !recorded) return 'done'
   if (!existsSync(root) || readdirSync(root).every((name) => name === TEARDOWN_RECORD)) {
+    let unregistered = false
     try {
-      if (sync.registered()) sync.unregister()
+      if (sync.registered()) {
+        sync.unregister()
+        unregistered = true
+      }
     } catch (e) {
       // Left registered over no files, which the next start registers again.
       logger.error('provider', 'unregister_failed', { root, error: e as Error })
     }
     if (recorded) finish(root, recorded)
+    else if (unregistered) {
+      // An account with no files leaves its sync root empty and writes no
+      // record. An empty folder that was not registered may be the user's.
+      removeRoot(root)
+    }
     return 'done'
   }
   const registered = sync.registered()

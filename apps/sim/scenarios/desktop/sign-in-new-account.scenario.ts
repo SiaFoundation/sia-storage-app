@@ -4,7 +4,7 @@ import { ACCOUNT_PHRASE, buttonEnabled, shownPhrase, setupReady, TOUR, WELCOME }
 export default defineScenario({
   name: 'a Mac with no account signs in through its window and is set up',
   description:
-    'The desktop app starts with no account and opens its window on Connect. The request waits until it is approved. The account is new, so the window shows a generated recovery phrase and will not continue until it is confirmed saved. The tour then shows its five slides while setup runs, with setup in its corner. Finishing it reaches setup, which lists each step as done and says where the app and the files are, and Done shows the status view.',
+    'The desktop app starts with no account, adds no Finder folder and opens its window on Connect. The request waits until it is approved. The account is new, so the window shows a generated recovery phrase and will not continue until it is confirmed saved. The tour then shows its five slides while setup runs, with setup in its corner. Finishing it reaches setup, which lists each step as done and says where the app and the files are, and Done shows the status view. The Finder folder is there once setup finishes.',
   devices: { mac: 'desktop-signed-out' },
   timeoutMs: 6 * 60_000,
   async run({ devices: { mac }, network, step, check, checkEqual, waitFor, capture }) {
@@ -18,6 +18,19 @@ export default defineScenario({
       (await mac.call<{ isConnected: boolean }>('connection.getState')).isConnected,
       false,
     )
+    // A launch logs `[mount] state` once it has added the Finder folder, or
+    // `[mount] cleared` once a launch with no account has removed what was
+    // left of it. The device's log holds only this launch, its first.
+    await step('the app settles its Finder folder', () =>
+      waitFor('the app to add or remove its Finder folder', async () =>
+        /\[mount\] (state|cleared)/.test(mac.appLog(100_000)),
+      ),
+    )
+    check(
+      'a Mac with no account adds no Finder folder',
+      !mac.appLog(100_000).includes('[mount] state'),
+    )
+    check('a Mac with no account has no Finder folder', !mac.hasFinderFolder())
 
     await step('hold the approval for the test to give', () => network.setApprovalMode('manual'))
     await step('ask to connect', () => ui.tap({ text: 'Connect' }))
@@ -79,6 +92,7 @@ export default defineScenario({
     })
 
     await step('setup finishes', () => setupReady(ui, 120_000))
+    check('the Finder folder is there once signed in', mac.hasFinderFolder())
     await capture('setup-finished', ['mac'])
     checkEqual(
       'setup lists every step as done',

@@ -278,6 +278,15 @@ export function createDarwinIntegration(
         if (!(await removeDomain(domainId))) return
       } else if (domainId) {
         await hideDomain(domainId)
+      } else if (opts?.remove && opts.config && agentInstalled()) {
+        // Asked first, so a launch with no account does not run the helper's
+        // unregister on a domain the system dropped long ago.
+        const id = opts.config.domainId
+        const there = await listed(id)
+        if (there === null || (there && !(await removeDomain(id)))) {
+          state = 'error'
+          return
+        }
       }
       state = 'absent'
       displayName = null

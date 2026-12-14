@@ -3,10 +3,11 @@
  *
  * The folder File Explorer shows is a Cloud Files sync root, and Windows
  * loads nothing to serve one. A process has to stay connected to it, so the
- * app runs the provider in `native/windows/provider` for as long as it runs
- * itself, starting it once the daemon is up and stopping it before the
- * daemon. The provider is a Bun program, like the daemon, because it reaches
- * Windows through Bun's FFI, and the two meet on the daemon's provider socket.
+ * app runs the provider in `native/windows/provider` while it runs with an
+ * account, starting it once the daemon says there is one and stopping it
+ * before the daemon. The provider is a Bun program, like the daemon, because
+ * it reaches Windows through Bun's FFI, and the two meet on the daemon's
+ * provider socket.
  *
  * The provider's standard input is how it is stopped: it exits when the pipe
  * closes, which also happens if this process dies, so none is left holding
@@ -279,12 +280,14 @@ export function createWindowsIntegration(
      * PC fails to open until the app runs again. Signing out removes what
      * the library holds in the folder, since that is the account's file
      * names and the contents of everything it downloaded. A file a program
-     * has open does not hold sign-out. A later start of the provider deletes
-     * it once Windows lets it, as `teardown.ts` beside the provider says.
+     * has open does not hold sign-out. The removal the app runs at each
+     * launch with no account, or a later start of the provider, deletes it
+     * once Windows lets it, as `teardown.ts` beside the provider says.
      */
     async stop(opts?: StopOptions) {
       await stopProvider()
-      const left = opts?.remove && serving ? await removeFolder(serving, removeMs) : 'done'
+      const target = serving ?? opts?.config ?? null
+      const left = opts?.remove && target ? await removeFolder(target, removeMs) : 'done'
       // Left as an error on failure, so the caller sees the folder is still
       // there and holds the wipe.
       if (left === 'failed') {
