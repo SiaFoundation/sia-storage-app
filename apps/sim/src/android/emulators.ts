@@ -75,17 +75,24 @@ async function avdName(): Promise<string> {
   return AVD
 }
 
-/** The newest installed system image for this machine's architecture. */
-function systemImage(): string {
-  const abi = process.arch === 'arm64' ? 'arm64-v8a' : 'x86_64'
-  const levels = existsSync(SYSTEM_IMAGES)
-    ? readdirSync(SYSTEM_IMAGES)
-        .filter((d) => /^android-\d+$/.test(d))
+/**
+ * The newest system image in `dir` for `abi`, as an sdkmanager package path.
+ * Only folders named for a whole or minor API level count (`android-36`,
+ * `android-36.1`), so a preview such as `android-37.2-beta1` or an extension level such as
+ * `android-36-ext19` is never picked.
+ */
+export function systemImage(
+  dir = SYSTEM_IMAGES,
+  abi = process.arch === 'arm64' ? 'arm64-v8a' : 'x86_64',
+): string {
+  const levels = existsSync(dir)
+    ? readdirSync(dir)
+        .filter((d) => /^android-\d+(\.\d+)?$/.test(d))
         .sort((a, b) => Number(b.slice(8)) - Number(a.slice(8)))
     : []
   for (const level of levels) {
     for (const tag of ['google_apis', 'google_apis_playstore', 'default']) {
-      if (existsSync(join(SYSTEM_IMAGES, level, tag, abi))) {
+      if (existsSync(join(dir, level, tag, abi))) {
         return `system-images;${level};${tag};${abi}`
       }
     }
