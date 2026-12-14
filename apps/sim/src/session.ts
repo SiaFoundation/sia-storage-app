@@ -56,9 +56,9 @@ export type DeviceRecord = {
   /** For a desktop device, the port its app serves the Chrome DevTools Protocol on. */
   debugPort?: number
   /**
-   * For a desktop device, set when it starts with no account. Sim then leaves
-   * sign-in to the app's own window, which is the only way those screens and
-   * the setup after them are ever shown.
+   * For a desktop device or a phone, set when it starts with no account. Sim
+   * then leaves sign-in to the app's own screens, which is the only way those
+   * screens and what follows them are ever shown.
    */
   signedOut?: boolean
 }

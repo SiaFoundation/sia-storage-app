@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { addDevice, type DesktopDevice } from '../src/devices'
+import { addDevice, type DesktopDevice, type PhoneDevice } from '../src/devices'
 import {
   desktopIdentity,
   desktopUnavailable,
@@ -126,7 +126,7 @@ describe("the error when a device's Finder folder does not open", () => {
   })
 })
 
-describe('a desktop device added signed out', () => {
+describe('a device added signed out', () => {
   const session = Session.create(`unit-signed-out-${process.pid}`, { fastTimers: true })
   // A session takes one desktop device, so the one added plainly has its own.
   const plain = Session.create(`unit-signed-in-${process.pid}`, { fastTimers: true })
@@ -144,11 +144,29 @@ describe('a desktop device added signed out', () => {
     expect(Session.load(session.name)?.state.devices.mac.signedOut).toBe(true)
   })
 
-  test('no other kind of device can be', async () => {
+  test('a CLI device cannot be', async () => {
     await expect(addDevice(session, 'laptop', 'cli', { signedOut: true })).rejects.toThrow(
-      'Only a desktop device can start signed out',
+      'Only a desktop device or a phone can start signed out',
     )
     expect(session.state.devices.laptop).toBeUndefined()
+  })
+
+  test('a phone can be, and is recorded as starting with no account', async () => {
+    const phone = await addDevice(session, 'phone', 'ios', { signedOut: true })
+    expect((phone as PhoneDevice).signedOut).toBe(true)
+    expect(Session.load(session.name)?.state.devices.phone.signedOut).toBe(true)
+  })
+
+  test('a phone in a live session cannot be', async () => {
+    const live = Session.create(`unit-live-${process.pid}`, { fastTimers: true, live: true })
+    try {
+      await expect(addDevice(live, 'phone', 'ios', { signedOut: true })).rejects.toThrow(
+        'A live session cannot start phone signed out',
+      )
+      expect(live.state.devices.phone).toBeUndefined()
+    } finally {
+      live.remove()
+    }
   })
 })
 

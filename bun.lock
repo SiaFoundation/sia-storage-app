@@ -242,6 +242,7 @@
       "name": "@siastorage/mock-network",
       "version": "0.0.1",
       "dependencies": {
+        "@noble/hashes": "2.4.0",
         "@siastorage/core": "workspace:*",
       },
       "devDependencies": {

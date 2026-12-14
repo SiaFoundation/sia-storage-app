@@ -77,8 +77,15 @@ export async function addDevice(
   if (!/^[a-z][a-z0-9-]*$/.test(name)) {
     throw new Error(`Device names are lowercase letters, digits and dashes: ${name}`)
   }
-  if (opts.signedOut && kind !== 'desktop') {
-    throw new Error(`Only a desktop device can start signed out, and ${name} is a ${kind} device`)
+  if (opts.signedOut && kind !== 'desktop' && kind !== 'ios' && kind !== 'android') {
+    throw new Error(
+      `Only a desktop device or a phone can start signed out, and ${name} is a ${kind} device`,
+    )
+  }
+  // A live phone signs into the real network, where approving a connection
+  // takes a person in a browser.
+  if (opts.signedOut && session.state.live) {
+    throw new Error(`A live session cannot start ${name} signed out`)
   }
   // A CLI daemon and the desktop app sign in through the mock network's
   // account, which a live session's network does not stand in for.

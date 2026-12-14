@@ -22,7 +22,10 @@ export function registerDeviceCommands({ program, current }: CommandContext): vo
   device
     .command('add <name>')
     .addOption(new Option('--kind <kind>', 'Device kind').choices(DEVICE_KINDS).default('cli'))
-    .option('--signed-out', 'Start a desktop device with no account, to sign in through its window')
+    .option(
+      '--signed-out',
+      'Start a desktop device or phone with no account, to sign in through the app',
+    )
     .action(async (name: string, opts: { kind: DeviceKind; signedOut?: boolean }) => {
       const d = await addDevice(current(), name, opts.kind, { signedOut: opts.signedOut })
       await d.start()

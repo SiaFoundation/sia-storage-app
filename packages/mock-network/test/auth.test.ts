@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createNodeRemoteAuth, mockAppKey, type RemoteAuth } from '../src/client/auth'
+import { createRemoteAuth, mockAppKey, type RemoteAuth } from '../src/client/auth'
 import { createNetworkControl, type NetworkControl } from '../src/control'
 import { type MockNetwork, startMockNetwork } from '../src/server'
 
@@ -20,8 +20,8 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mock-network-auth-'))
   network = startMockNetwork({ dir: join(dir, 'state'), publishEveryMs: 0 })
   control = createNetworkControl(network.url)
-  phone = createNodeRemoteAuth({ url: network.url, device: 'phone' })
-  laptop = createNodeRemoteAuth({ url: network.url, device: 'laptop' })
+  phone = createRemoteAuth({ url: network.url, device: 'phone' })
+  laptop = createRemoteAuth({ url: network.url, device: 'laptop' })
 })
 
 afterEach(async () => {
@@ -113,7 +113,7 @@ describe('signing in on the mock network', () => {
     await signIn(phone)
     await network.stop()
     network = startMockNetwork({ dir: join(dir, 'state'), publishEveryMs: 0 })
-    laptop = createNodeRemoteAuth({ url: network.url, device: 'laptop' })
+    laptop = createRemoteAuth({ url: network.url, device: 'laptop' })
 
     await laptop.createBuilder('https://sia.storage', '{}')
     await laptop.requestConnection()

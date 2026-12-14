@@ -53,6 +53,15 @@ export abstract class PhoneDevice implements Device {
     protected readonly session: Session,
   ) {}
 
+  /**
+   * Whether the phone was added to start with no account. Sim then leaves it
+   * on the welcome screen for a scenario to sign in through. Once it has
+   * signed in that way a restart finds the account like any other phone's.
+   */
+  get signedOut(): boolean {
+    return this.session.state.devices[this.name]?.signedOut === true
+  }
+
   /** The simulator udid or emulator serial this device runs on, once it has one. */
   protected get target(): string | undefined {
     return this.session.state.devices[this.name]?.target
@@ -344,6 +353,9 @@ export abstract class PhoneDevice implements Device {
         if (lastStep && !steps.at(-1)?.endsWith(` ${lastStep}`)) {
           steps.push(`${new Date().toISOString()} ${lastStep}`)
         }
+        // A phone added signed out is ready once it has started on its
+        // welcome screen, where the scenario signs in through the app.
+        if (!s.hasOnboarded && this.signedOut) return !s.isInitializing
         if (!s.hasOnboarded) {
           // The app runs initApp at launch and sim.signIn runs it again. Two
           // runs at once migrate the database together, and the app crashes

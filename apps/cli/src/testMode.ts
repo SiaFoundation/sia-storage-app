@@ -1,5 +1,5 @@
 import type { SdkAdapter, SdkAuthAdapters } from '@siastorage/core/adapters'
-import { createNodeRemoteAuth } from '@siastorage/mock-network/client/auth'
+import { createRemoteAuth } from '@siastorage/mock-network/client/auth'
 import { createNodeRemoteSdk } from '@siastorage/mock-network/client/node'
 import { MOCK_APP_KEY_HEX, MOCK_PHRASE } from '@siastorage/mock-network/protocol'
 import { MockSdk } from '@siastorage/sdk-mock'
@@ -41,7 +41,7 @@ export function createTestBootstrap(): Bootstrap {
   }
 
   const authAdapters: SdkAuthAdapters = {
-    ...(networkUrl ? createNodeRemoteAuth({ url: networkUrl, device }) : stubbedSignIn),
+    ...(networkUrl ? createRemoteAuth({ url: networkUrl, device }) : stubbedSignIn),
     generateRecoveryPhrase() {
       return MOCK_PHRASE
     },

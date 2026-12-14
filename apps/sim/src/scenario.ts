@@ -51,14 +51,26 @@ export type StepRecord = { name: string; ms: number; ok: boolean; error?: string
  * `desktop` is the installed desktop app on this Mac, and a scenario asking
  * for one is skipped on a machine that has none. `desktop-signed-out` is the
  * same app started with no account, for a scenario that signs in through its
- * window. `windows` is the desktop app in the Windows VM, and a scenario
- * asking for one is skipped on a machine with no such VM.
+ * window, and `phone-signed-out` is a phone left on its welcome screen, for a
+ * scenario that signs in through the app's onboarding. `windows` is the
+ * desktop app in the Windows VM, and a scenario asking for one is skipped on
+ * a machine with no such VM.
  */
-type ScenarioDeviceKind = 'cli' | 'phone' | 'desktop' | 'desktop-signed-out' | 'windows'
+type ScenarioDeviceKind =
+  | 'cli'
+  | 'phone'
+  | 'phone-signed-out'
+  | 'desktop'
+  | 'desktop-signed-out'
+  | 'windows'
 
 /** Whether a scenario's device is the desktop app, signed in or not. */
 export const isDesktopKind = (kind: ScenarioDeviceKind): boolean =>
   kind === 'desktop' || kind === 'desktop-signed-out'
+
+/** Whether a scenario's device is a phone, signed in or not. */
+export const isPhoneKind = (kind: ScenarioDeviceKind): kind is 'phone' | 'phone-signed-out' =>
+  kind === 'phone' || kind === 'phone-signed-out'
 
 export type DeviceMap = Record<string, ScenarioDeviceKind>
 
