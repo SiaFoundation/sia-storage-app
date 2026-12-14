@@ -577,9 +577,28 @@ its sign-in window shows only after Sign Out.
 - Code: `app.auth`; screens `OnboardingWelcome`, `OnboardingRecoveryPhrase`,
   `OnboardingAdvancedIndexer`, `SwitchIndexer`, `SwitchRecoveryPhrase`,
   `SwitchFinished`; CLI `connect`, `reset`
-- Tests: scenarios `mobile/resync-removes-local-copies` runs Clear local data
-  and resync. None drive the phone's sign-in screens. Sim phones sign in
-  through test mode. The desktop app's are under Signing in on the Mac.
+- Check: `bun sim net auth` lists the connection requests, whether each was
+  told it was reconnecting, and the app keys registered.
+- Tests: scenarios `mobile/sign-in-new-account`,
+  `mobile/sign-in-existing-account`, `mobile/sign-in-waits-for-approval`,
+  `mobile/resync-removes-local-copies`, which runs Clear local data and
+  resync. The desktop app's are under Signing in on the Mac.
+- Phone, a device added signed out:
+
+```sh
+bun sim up --cli= --ios phone --signed-out phone
+bun sim net approval manual
+bun sim device tap phone --id welcome-sign-in-button
+bun sim device expect phone --id welcome-connecting-text
+bun sim net approve
+bun sim device expect phone --id recovery-title
+bun sim device tap phone --id recovery-checkbox
+bun sim device tap phone --id recovery-continue-button
+```
+
+A phone added without `--signed-out` is signed in by sim once the app starts,
+so its onboarding screens show only after a reset.
+
 - Phone, the Switch indexer screens:
 
 ```sim

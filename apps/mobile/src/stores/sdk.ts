@@ -433,12 +433,20 @@ async function runBrowserAuthFlow(indexerURL: string): Promise<Result<void, Auth
       CONNECTION_TIMEOUT_MS,
     )
 
-    // The mock network approves at once, and there is no page to open.
+    // The mock network has no page to open, and settles the request itself or
+    // holds it for a test to approve or deny. A denial is mapped as
+    // waitForUserApproval maps one, so it reaches the approval_error branch.
     const [, approvalErr] =
       simNetwork && !simNetwork.live
         ? await app()
             .auth.builder.waitForApproval()
-            .then(() => ok(undefined))
+            .then(
+              (): Result<void, AuthError> => ok(undefined),
+              (e: Error): Result<void, AuthError> =>
+                err(
+                  isAbortError(e) ? { type: 'cancelled' } : { type: 'error', message: e.message },
+                ),
+            )
         : await waitForUserApproval(responseUrl)
     if (approvalErr) {
       if (approvalErr.type === 'cancelled') {

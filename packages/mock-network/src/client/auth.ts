@@ -1,13 +1,15 @@
 /**
- * Sign-in against the mock network, for Node and Bun processes: the calls the
- * real SDK's connection builder makes, as requests a test can approve, deny
- * and inspect.
+ * Sign-in against the mock network: the calls the real SDK's connection
+ * builder makes, as requests a test can approve, deny and inspect. It runs in
+ * Node and Bun processes and in the mobile app's Hermes runtime, which has no
+ * `node:crypto`, so the key is hashed with @noble/hashes.
  *
  * The network is one account. An app key here is the SHA-256 of the recovery
  * phrase, which keeps the one property sign-in depends on: the same phrase
  * gives the same key on every device, and a different phrase gives another.
  */
-import { createHash } from 'node:crypto'
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import type { SdkAuthAdapters } from '@siastorage/core/adapters'
 import { DEVICE_HEADER, type WireApproval, type WireConnectionRequest } from '../protocol'
 import { parse } from './index'
@@ -31,10 +33,10 @@ export type RemoteAuth = Required<
 >
 
 export function mockAppKey(mnemonic: string): string {
-  return createHash('sha256').update(mnemonic).digest('hex')
+  return bytesToHex(sha256(utf8ToBytes(mnemonic)))
 }
 
-export function createNodeRemoteAuth(options: { url: string; device: string }): RemoteAuth {
+export function createRemoteAuth(options: { url: string; device: string }): RemoteAuth {
   const base = `${options.url.replace(/\/$/, '')}/sdk/auth`
   const headers = { [DEVICE_HEADER]: options.device, 'content-type': 'application/json' }
   let requestId: string | null = null

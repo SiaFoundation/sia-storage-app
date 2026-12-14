@@ -1,14 +1,17 @@
 /**
- * Sign-in for simulation test mode. Approves at once, hands out a fixed app
- * key and recovery phrase, and connects to the mock network.
+ * Sign-in for simulation test mode. Connection requests, approval and
+ * registration go to the mock network, which a test can make approve or deny, so a phone signs in the way
+ * a CLI or desktop device does and its key is one the network knows.
  */
 import type { SdkAdapter } from '@siastorage/core/adapters'
 import { createRemoteSdk, type FileOpener, type FileSender } from '@siastorage/mock-network/client'
-import { MOCK_APP_KEY_HEX, MOCK_PHRASE } from '@siastorage/mock-network/protocol'
+import { createRemoteAuth, type RemoteAuth } from '@siastorage/mock-network/client/auth'
+import { MOCK_PHRASE } from '@siastorage/mock-network/protocol'
 // oxlint-disable-next-line no-restricted-imports -- File constructor + .writableStream() (async)
 import { File } from 'expo-file-system'
 import { FileSystemUploadType, uploadAsync } from 'expo-file-system/legacy'
 import RNFS from 'react-native-fs'
+import { validateRecoveryPhrase } from 'react-native-sia'
 import type { MobileSdkAuth } from '../adapters/auth'
 
 /**
@@ -40,6 +43,7 @@ const openFileForWrite: FileOpener = async (path) => {
 
 export class SimSdkAuth implements MobileSdkAuth {
   private readonly sdk: SdkAdapter
+  private readonly auth: RemoteAuth
   private connected = false
   private onConnectedHandler: ((appKeyHex: string, indexerUrl: string) => Promise<void>) | null =
     null
@@ -50,6 +54,7 @@ export class SimSdkAuth implements MobileSdkAuth {
       sendFile: sendFileNatively,
       openFile: openFileForWrite,
     })
+    this.auth = createRemoteAuth(network)
   }
 
   setOnConnected(handler: (appKeyHex: string, indexerUrl: string) => Promise<void>): void {
@@ -60,33 +65,47 @@ export class SimSdkAuth implements MobileSdkAuth {
     return this.connected ? this.sdk : null
   }
 
-  createBuilder(): void {}
-
-  async requestConnection(): Promise<string> {
-    return 'sia://callback'
+  createBuilder(): void {
+    this.auth.createBuilder('', '')
   }
 
-  async waitForApproval(): Promise<void> {}
+  requestConnection(): Promise<string> {
+    return this.auth.requestConnection()
+  }
 
+  waitForApproval(): Promise<void> {
+    return this.auth.waitForApproval()
+  }
+
+  // Not asked of the network: a phone relaunched while a scenario holds it
+  // offline has always come up connected, and scenarios that kill an offline
+  // phone rely on that, as they do for a CLI device.
   async connectWithKey(): Promise<boolean> {
     this.connected = true
     return true
   }
 
-  async register(): Promise<string> {
+  async register(mnemonic: string): Promise<string> {
+    const appKey = await this.auth.register(mnemonic)
     this.connected = true
-    return MOCK_APP_KEY_HEX
+    return appKey
   }
 
+  // Every device on the mock network generates the one phrase, so a phone and
+  // a CLI device that each start a new account hold the same key.
   generateRecoveryPhrase(): string {
     return MOCK_PHRASE
   }
 
-  validateRecoveryPhrase(): void {}
+  validateRecoveryPhrase(phrase: string): void {
+    validateRecoveryPhrase(phrase)
+  }
 
   async onConnected(appKeyHex: string, indexerUrl: string): Promise<void> {
     await this.onConnectedHandler?.(appKeyHex, indexerUrl)
   }
 
-  cancelAuth(): void {}
+  cancelAuth(): void {
+    this.auth.cancelAuth()
+  }
 }

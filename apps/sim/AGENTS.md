@@ -20,13 +20,15 @@ Every device talks to it over HTTP, so it keeps one set of objects and one event
 stream for all of them, persisted under the session directory. Nothing touches a
 real account, except phones in a live session, described below.
 
-The network is one account, and it holds sign-in too. A CLI or desktop device
-asks it for a connection, and registers the app key its recovery phrase derives,
-so the same phrase gives every device the same key. A request is approved as it
-arrives unless a test switches to `manual` and settles each one with `approve`
-or `deny`. A device that signs in once the account has a key is told it is
-reconnecting, and can ask whether a phrase is one the account holds. Phones
-still sign in inside the app with a fixed key and register nothing here.
+The network is one account, and it holds sign-in too. Every device, CLI,
+desktop or phone, asks it for a connection, and registers the app key its
+recovery phrase derives, so the same phrase gives every device the same key. A
+request is approved as it arrives unless a test switches to `manual` and
+settles each one with `approve` or `deny`. A device that signs in once the
+account has a key is told it is reconnecting, and can ask whether a phrase is
+one the account holds. A phone checks its key with the network only when it
+signs in, never at launch, so a phone killed while offline still comes up
+connected.
 
 ## Working on a feature
 
@@ -139,6 +141,13 @@ account: its daemon is disconnected, the app opens its window on sign-in, and
 the test signs in through that window. A test build never opens the approval
 page in a browser. The test approves the request on the network instead.
 
+A phone is signed in by sim through the app's own sign-in calls once the app
+has started, and never shows the onboarding screens. Added signed out, with
+`--signed-out` or as `phone-signed-out` in a scenario, it is left on its
+welcome screen, and the test signs in through the onboarding screens. The app
+skips the browser on the mock network and waits for the network to settle its
+request.
+
 macOS syncs the test build's Finder folder only once it has been switched on
 under File Providers in System Settings, General, Login Items & Extensions.
 Until then the device stops at start and says so.
@@ -234,6 +243,7 @@ bun sim device ui phone                 # visible elements, for writing selector
 bun sim device tap phone --label "Add files"
 bun sim up --cli laptop --desktop mac     # the desktop test build on this Mac
 bun sim up --cli= --desktop mac --signed-out mac  # the same, with no account yet
+bun sim up --cli= --ios phone --signed-out phone   # a phone on its welcome screen
 bun sim net approval manual             # connection requests wait for approve or deny
 bun sim net approve                     # also: deny, and `net auth` to list requests and keys
 bun sim device open mac                 # the app's window, as launching it again does
@@ -311,7 +321,8 @@ The kill itself needs a real phone.
 ## Scenarios
 
 A scenario is a file in `scenarios/` ending `.scenario.ts`. It declares its
-devices as `cli`, `phone`, `desktop`, `desktop-signed-out` or `windows`, runs
+devices as `cli`, `phone`, `phone-signed-out`, `desktop`, `desktop-signed-out`
+or `windows`, runs
 steps, and records checks. Each device arrives typed by its kind, so a `cli` device has
 `cli()`, `stage()` and `mount()`, a `phone` has `ui()` and `importFiles()`, and a `desktop`
 device has `finderList()`, `finderRead()`, `finderWrite()`, `finderRename()`,

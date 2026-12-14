@@ -33,6 +33,7 @@ export function RecoveryPhraseInput({
         ]}
       >
         <TextInput
+          testID="recovery-phrase-input"
           accessibilityLabel="Recovery phrase"
           value={value}
           onChangeText={onChangeText}

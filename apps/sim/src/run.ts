@@ -29,6 +29,7 @@ import {
   createContext,
   type DeviceMap,
   isDesktopKind,
+  isPhoneKind,
   PreconditionFailed,
   type Scenario,
   type ScenarioDevices,
@@ -363,7 +364,7 @@ async function runOne(
       const unavailable = await windowsUnavailable()
       if (unavailable) throw new Skipped(unavailable)
     }
-    needs = Object.values(scenario.devices).includes('phone') ? [opts.phone ?? 'ios'] : []
+    needs = Object.values(scenario.devices).some(isPhoneKind) ? [opts.phone ?? 'ios'] : []
     const why = cannotStart(needs)
     if (why) throw new GaveUp(why)
     await startNetwork(session)
@@ -375,8 +376,12 @@ async function runOne(
       devices[name] = await addDevice(
         session,
         name,
-        kind === 'phone' ? (opts.phone ?? 'ios') : kind === 'desktop-signed-out' ? 'desktop' : kind,
-        { signedOut: kind === 'desktop-signed-out' },
+        isPhoneKind(kind)
+          ? (opts.phone ?? 'ios')
+          : kind === 'desktop-signed-out'
+            ? 'desktop'
+            : kind,
+        { signedOut: kind === 'desktop-signed-out' || kind === 'phone-signed-out' },
       )
     }
     // A phone's first start can build WebDriverAgent or boot a simulator, so

@@ -21,7 +21,7 @@ export function registerSessionCommands({ program, sessionName, current }: Comma
     )
     .option(
       '--signed-out <names>',
-      'Comma-separated desktop device names that start with no account, to sign in through the window',
+      'Comma-separated desktop or phone device names that start with no account, to sign in through the app',
       '',
     )
   for (const kind of DEVICE_KINDS) {
