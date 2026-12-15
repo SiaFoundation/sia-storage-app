@@ -1,7 +1,7 @@
 /*
- * The popover's activity tab: the files added most recently, newest first,
- * each with when it was added, and with its upload's progress while it is
- * still on its way to Sia.
+ * The popover's activity tab: the files added or edited most recently on any
+ * device, newest first, each with when, and with its upload's progress while
+ * it is still on its way to Sia.
  *
  * Clicking a row selects the file in Finder. Pointing at it swaps its status
  * mark for a link button, which makes a share link for the file and copies it
@@ -192,11 +192,7 @@ function ActivityRow({
         </span>
         <span className="pointer-events-none relative flex min-w-0 flex-auto flex-col gap-px">
           <FileName name={file.name} />
-          <Subtitle
-            share={share}
-            activity={activity}
-            detail={rowDetail(activity, file.addedAt, now)}
-          />
+          <Subtitle share={share} activity={activity} detail={rowDetail(activity, file, now)} />
         </span>
         {/* The mark and the actions share one slot and swap by opacity, not
             display, so the buttons stay in the tab order and a keyboard focus

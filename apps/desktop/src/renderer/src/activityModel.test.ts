@@ -24,6 +24,7 @@ function file(over: Partial<RecentFile> = {}): RecentFile {
     uploaded: false,
     local: true,
     lost: false,
+    updated: false,
     ...over,
   }
 }
@@ -96,18 +97,27 @@ describe('when a file was added', () => {
 describe('the line under a file name', () => {
   const now = new Date(2026, 10, 2, 12, 0).getTime()
 
+  const uploaded = { kind: 'uploaded' } as const
+  const added = (ago: number) => file({ addedAt: now - ago })
+
   it('says only when an uploaded file was added', () => {
-    const uploaded = { kind: 'uploaded' } as const
-    expect(rowDetail(uploaded, now - 20_000, now)).toBe('Added just now')
-    expect(rowDetail(uploaded, now - 5 * 60_000, now)).toBe('Added 5 min ago')
-    expect(rowDetail(uploaded, now - 30 * 3_600_000, now)).toBe('Added yesterday')
+    expect(rowDetail(uploaded, added(20_000), now)).toBe('Added just now')
+    expect(rowDetail(uploaded, added(5 * 60_000), now)).toBe('Added 5 min ago')
+    expect(rowDetail(uploaded, added(30 * 3_600_000), now)).toBe('Added yesterday')
+  })
+
+  it('says an edited file was updated, as of when its new version was added', () => {
+    const edited = file({ addedAt: now - 5 * 60_000, updated: true })
+    expect(rowDetail(uploaded, edited, now)).toBe('Updated 5 min ago')
   })
 
   it('gives only the state of a file that is not uploaded yet', () => {
-    expect(rowDetail({ kind: 'uploading', progress: 0.5 }, now - 5 * 60_000, now)).toBe(
+    expect(rowDetail({ kind: 'uploading', progress: 0.5 }, added(5 * 60_000), now)).toBe(
       'Uploading 50%',
     )
-    expect(rowDetail({ kind: 'failed' }, now - 20_000, now)).toBe('Upload error')
+    expect(rowDetail({ kind: 'failed' }, file({ addedAt: now - 20_000, updated: true }), now)).toBe(
+      'Upload error',
+    )
   })
 })
 

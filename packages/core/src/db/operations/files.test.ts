@@ -21,6 +21,7 @@ import {
   queryFileStats,
   queryLostFiles,
   queryRecentFiles,
+  recordAddedElsewhere,
   queryUnsentOlderVersion,
   tombstoneUnsentOlderVersion,
   queryUnuploadedFileBytes,
@@ -39,6 +40,7 @@ import { upsertFsMeta } from './fs'
 import {
   clearObjectIfUnchanged,
   clearObjectsNeedsSyncUp,
+  deleteObject,
   insertObject,
   markAllObjectsNeedsSyncUp,
 } from './localObjects'
@@ -1219,5 +1221,133 @@ describe('queryRecentFiles', () => {
       ['filed', 'Photos', 1],
       ['unfiled', null, 0],
     ])
+  })
+
+  it('lists a file sync brought here at the time the device that added it uploaded it, and one added here at its own time', async () => {
+    // Added here at 5000 and uploaded at 5100.
+    await insertFile(db(), makeFileRecord('mine', { addedAt: 5000 }))
+    await insertObject(db(), makeLocalObject('mine', { createdAt: new Date(5100) }))
+    // Uploaded elsewhere at 1000 and 3000, both synced here at 9000.
+    await insertFile(db(), makeFileRecord('older', { addedAt: 9000 }))
+    await insertObject(db(), makeLocalObject('older', { createdAt: new Date(1000) }))
+    await insertFile(db(), makeFileRecord('newer', { addedAt: 9000 }))
+    await insertObject(db(), makeLocalObject('newer', { createdAt: new Date(3000) }))
+
+    await recordAddedElsewhere(db(), ['mine', 'older', 'newer'])
+
+    const rows = await queryRecentFiles(db(), INDEXER_URL, 10)
+    expect(rows.map((r) => [r.id, r.addedAt])).toEqual([
+      ['mine', 5000],
+      ['newer', 3000],
+      ['older', 1000],
+    ])
+  })
+
+  it("dates a file saved from a share link by when it was saved, not by the sharer's upload, here and on another device", async () => {
+    // Saved on this device at 7000, pinning the sharer's object made at 1000.
+    await insertFile(db(), makeFileRecord('saved-here', { createdAt: 7000, addedAt: 7000 }))
+    await insertObject(db(), makeLocalObject('saved-here', { createdAt: new Date(1000) }))
+    // Saved on another device at 6000 and synced here at 9000.
+    await insertFile(db(), makeFileRecord('saved-there', { createdAt: 6000, addedAt: 9000 }))
+    await insertObject(db(), makeLocalObject('saved-there', { createdAt: new Date(1000) }))
+
+    await recordAddedElsewhere(db(), ['saved-here', 'saved-there'])
+
+    const rows = await queryRecentFiles(db(), INDEXER_URL, 10)
+    expect(rows.map((r) => [r.id, r.addedAt])).toEqual([
+      ['saved-here', 7000],
+      ['saved-there', 6000],
+    ])
+  })
+
+  it('moves a synced file earlier when an older object of it arrives in a later sync, and never later', async () => {
+    await insertFile(db(), makeFileRecord('synced', { addedAt: 9000 }))
+    await insertObject(db(), makeLocalObject('synced', { createdAt: new Date(3000) }))
+    await recordAddedElsewhere(db(), ['synced'])
+    expect((await queryRecentFiles(db(), INDEXER_URL, 10))[0].addedAt).toBe(3000)
+
+    await insertObject(
+      db(),
+      makeLocalObject('synced', {
+        indexerURL: 'https://other.example.com',
+        id: 'obj-synced-other',
+        createdAt: new Date(1000),
+      }),
+    )
+    await recordAddedElsewhere(db(), ['synced'])
+    expect((await queryRecentFiles(db(), INDEXER_URL, 10))[0].addedAt).toBe(1000)
+
+    // Losing that object leaves the earlier time in place.
+    await deleteObject(db(), 'obj-synced-other', 'https://other.example.com')
+    await recordAddedElsewhere(db(), ['synced'])
+    expect((await queryRecentFiles(db(), INDEXER_URL, 10))[0].addedAt).toBe(1000)
+  })
+
+  it('marks a file updated when another version is live or trashed, also after a rename, and not for a same-named file trashed elsewhere or before it was added', async () => {
+    const dir = await insertDirectory(db(), 'Work')
+    await insertFile(db(), makeFileRecord('once', { addedAt: 1000 }))
+    await insertFile(db(), makeFileRecord('v1', { name: 'doc.txt', addedAt: 1000, updatedAt: 1 }))
+    await insertFile(db(), makeFileRecord('v2', { name: 'doc.txt', addedAt: 2000, updatedAt: 2 }))
+    // An older version sync brought here already trashed, which takes a
+    // stackId of its own. It was trashed after the newer one was added.
+    await insertFile(
+      db(),
+      makeFileRecord('n1', { name: 'notes.txt', addedAt: 3000, updatedAt: 1, trashedAt: 3500 }),
+    )
+    await insertFile(db(), makeFileRecord('n2', { name: 'notes.txt', addedAt: 3000, updatedAt: 2 }))
+    // A same-named file trashed from another folder is not a version of it.
+    await insertFile(
+      db(),
+      makeFileRecord('o1', { name: 'other.txt', addedAt: 4000, updatedAt: 1 }),
+      { directoryId: dir.id },
+    )
+    await trashFilesAndThumbnails(db(), ['o1'])
+    await insertFile(db(), makeFileRecord('o2', { name: 'other.txt', addedAt: 4000, updatedAt: 2 }))
+    // An older version trashed from the same folder is. w2 goes in before
+    // w1 is trashed, since trashing a folder's last file removes the folder.
+    const home = await insertDirectory(db(), 'Home')
+    await insertFile(
+      db(),
+      makeFileRecord('w1', { name: 'plan.txt', addedAt: 4500, updatedAt: 1 }),
+      { directoryId: home.id },
+    )
+    await insertFile(
+      db(),
+      makeFileRecord('w2', { name: 'plan.txt', addedAt: 4500, updatedAt: 2 }),
+      { directoryId: home.id },
+    )
+    await trashFilesAndThumbnails(db(), ['w1'])
+    // An edit renamed after its older version went to the trash.
+    await insertFile(db(), makeFileRecord('r1', { name: 'draft.txt', addedAt: 5000, updatedAt: 1 }))
+    await insertFile(db(), makeFileRecord('r2', { name: 'draft.txt', addedAt: 5000, updatedAt: 2 }))
+    await trashFilesAndThumbnails(db(), ['r1'])
+    await renameAllFileVersions(db(), 'draft.txt', null, 'final.txt')
+    // A file trashed whole, then a new file of the same name added after.
+    await insertFile(
+      db(),
+      makeFileRecord('m1', { name: 'report.pdf', addedAt: 100, updatedAt: 100 }),
+    )
+    await trashFilesAndThumbnails(db(), ['m1'])
+    const later = Date.now() + 60_000
+    await insertFile(
+      db(),
+      makeFileRecord('m2', { name: 'report.pdf', addedAt: later, updatedAt: later }),
+    )
+
+    const expected = [
+      ['m2', 0],
+      ['r2', 1],
+      ['w2', 1],
+      ['o2', 0],
+      ['n2', 1],
+      ['v2', 1],
+      ['once', 0],
+    ]
+    const before = await queryRecentFiles(db(), INDEXER_URL, 10)
+    expect(before.map((r) => [r.id, r.updated])).toEqual(expected)
+
+    await trashFilesAndThumbnails(db(), ['v1'])
+    const after = await queryRecentFiles(db(), INDEXER_URL, 10)
+    expect(after.map((r) => [r.id, r.updated])).toEqual(expected)
   })
 })

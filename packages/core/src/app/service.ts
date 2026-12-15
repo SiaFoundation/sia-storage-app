@@ -327,6 +327,12 @@ export interface AppService {
     ): Promise<void>
     /** The DISTINCT (name, directoryId) version groups the given file IDs sit in. */
     queryNameDirGroups(fileIds: string[]): Promise<{ name: string; directoryId: string | null }[]>
+    /**
+     * For files sync just created or updated, records when the device that
+     * added each one uploaded it, from its earliest object. Call it after
+     * their objects are written.
+     */
+    recordAddedElsewhere(fileIds: string[]): Promise<void>
     /** Trashes files and their thumbnails. */
     trash(ids: string[]): Promise<void>
     /** Restores files and their thumbnails from trash. */
@@ -371,8 +377,8 @@ export interface AppService {
     /** How many entries the trash holds. */
     trashCount(): Promise<number>
     /**
-     * The `limit` files added to this device most recently, newest first, with
-     * uploaded meaning an object on `indexerURL`.
+     * The `limit` files added to the library most recently, on any device,
+     * newest first, with uploaded meaning an object on `indexerURL`.
      */
     recent(indexerURL: string, limit: number): Promise<RecentFile[]>
     /**

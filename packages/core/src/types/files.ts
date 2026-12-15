@@ -143,7 +143,12 @@ export type RecentFile = {
   name: string
   type: string
   size: number
-  /** When this device first had the file, ms since the epoch. */
+  /**
+   * When this version first reached the library, ms since the epoch. For one
+   * another device added, that is when it uploaded it, or the file's
+   * createdAt where that is later, as for a file saved from a share link, and
+   * never later than when it got here.
+   */
   addedAt: number
   /** The folder it is in, or null for the top of the library. */
   folder: string | null
@@ -153,6 +158,13 @@ export type RecentFile = {
   local: boolean
   /** Set when the file can no longer be uploaded or downloaded. */
   lost: boolean
+  /**
+   * Another version of the file is live or in the trash, or a file of the
+   * same name was trashed from the same folder after this version was added,
+   * so this version reads as an edit. Once the older versions leave the trash
+   * for good, the file reads as added again.
+   */
+  updated: boolean
 }
 
 /** A file brought back from the trash, under the name it came back with. */

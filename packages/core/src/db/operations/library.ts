@@ -76,7 +76,7 @@ export function buildRecordFilter(alias: string, opts: RecordFilterOpts = {}): s
 // filter finds its few rows faster than walking the whole library in order.
 const SORT_INDEXES: Record<SortBy, string> = {
   DATE: 'idx_files_current_createdAt',
-  ADDED: 'idx_files_current_addedAt',
+  ADDED: 'idx_files_current_firstAdded',
   SIZE: 'idx_files_current_size',
   NAME: 'idx_files_current_nameSortKey',
 }
@@ -183,7 +183,10 @@ export function buildLibraryQueryParts(
       orderExpr = `${tableAlias}.nameSortKey ${dir}, ${tableAlias}.id ${dir}`
       break
     case 'ADDED':
-      orderExpr = `${tableAlias}.addedAt ${dir}, ${tableAlias}.id ${dir}`
+      // A file synced from another device sorts by when that device
+      // uploaded it, not by when it reached this one, as the recent files
+      // list does.
+      orderExpr = `coalesce(${tableAlias}.addedElsewhereAt, ${tableAlias}.addedAt) ${dir}, ${tableAlias}.id ${dir}`
       break
     case 'SIZE':
       orderExpr = `${tableAlias}.size ${dir}, ${tableAlias}.id ${dir}`
@@ -292,9 +295,8 @@ export async function queryFilePositionInSortedList(
     createdAt: number
     addedAt: number
   }>(
-    `SELECT f.id, f.nameSortKey, f.size, f.createdAt, f.addedAt FROM files f ${
-      where ? `${where} AND f.id = ?` : 'WHERE f.id = ?'
-    } LIMIT 1`,
+    `SELECT f.id, f.nameSortKey, f.size, f.createdAt, coalesce(f.addedElsewhereAt, f.addedAt) AS addedAt
+     FROM files f ${where ? `${where} AND f.id = ?` : 'WHERE f.id = ?'} LIMIT 1`,
     ...queryParams,
     fileId,
   )
@@ -304,13 +306,13 @@ export async function queryFilePositionInSortedList(
   }
 
   const columnMap = {
-    NAME: { column: 'nameSortKey', value: anchorRow.nameSortKey ?? '' },
-    ADDED: { column: 'addedAt', value: anchorRow.addedAt },
-    SIZE: { column: 'size', value: anchorRow.size },
-    DATE: { column: 'createdAt', value: anchorRow.createdAt },
+    NAME: { expr: 'f.nameSortKey', value: anchorRow.nameSortKey ?? '' },
+    ADDED: { expr: 'coalesce(f.addedElsewhereAt, f.addedAt)', value: anchorRow.addedAt },
+    SIZE: { expr: 'f.size', value: anchorRow.size },
+    DATE: { expr: 'f.createdAt', value: anchorRow.createdAt },
   } as const
-  const { column, value } = columnMap[opts.sortBy] ?? columnMap.DATE
-  const beforeCursor = buildBeforeCursor(opts.sortDir, 'f', value, anchorRow.id, column)
+  const { expr, value } = columnMap[opts.sortBy] ?? columnMap.DATE
+  const beforeCursor = buildBeforeCursor(opts.sortDir, expr, value, anchorRow.id)
 
   const result = await db.getFirstAsync<{ count: number }>(
     `SELECT COUNT(*) as count FROM files f ${indexedBy.sort} ${
@@ -400,14 +402,13 @@ export async function queryFileExists(db: DatabaseAdapter, fileId: string): Prom
 
 function buildBeforeCursor(
   dir: SortDir,
-  alias: string,
+  expr: string,
   anchorValue: number | string,
   anchorId: string,
-  column: string,
 ): { clause: string; params: (string | number)[] } {
   const op = dir === 'ASC' ? '<' : '>'
   return {
-    clause: `(${alias}.${column} ${op} ?) OR (${alias}.${column} = ? AND ${alias}.id ${op} ?)`,
+    clause: `(${expr} ${op} ?) OR (${expr} = ? AND f.id ${op} ?)`,
     params: [anchorValue, anchorValue, anchorId],
   }
 }

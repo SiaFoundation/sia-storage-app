@@ -44,7 +44,7 @@ type Stamp = { id: string; u: number }
  * A live file's versions share a name and folder. A trashed file's versions
  * share a name, the folder they left and their trashedAt, which is how a
  * restore groups them. The joins read each group through an index:
- * idx_files_version_group for live rows, idx_files_trashed_versions for
+ * idx_files_version_group for live rows, idx_files_trashed_name for
  * trashed ones.
  */
 const LIVE = `f.kind = 'file' AND f.trashedAt IS NULL AND f.deletedAt IS NULL`

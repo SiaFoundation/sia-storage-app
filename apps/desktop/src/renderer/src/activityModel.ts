@@ -106,13 +106,19 @@ export function addedLabel(addedAt: number, now: number): string {
 
 /**
  * The line under a file's name: when an uploaded file was added to the
- * library, and otherwise the state alone, since the popover is too narrow for
- * both and the list's order already shows which files are new.
+ * library, or for an edit when its new version was, and otherwise the state
+ * alone, since the popover is too narrow for both and the list's order
+ * already shows which files are new.
  */
-export function rowDetail(activity: FileActivity, addedAt: number, now: number): string {
+export function rowDetail(
+  activity: FileActivity,
+  file: Pick<RecentFile, 'addedAt' | 'updated'>,
+  now: number,
+): string {
   if (activity.kind !== 'uploaded') return activityLabel(activity)
-  const when = addedLabel(addedAt, now)
-  return `Added ${when === 'Just now' || when === 'Yesterday' ? when.toLowerCase() : when}`
+  const when = addedLabel(file.addedAt, now)
+  const verb = file.updated ? 'Updated' : 'Added'
+  return `${verb} ${when === 'Just now' || when === 'Yesterday' ? when.toLowerCase() : when}`
 }
 
 export type QuickShare = { mode: ShareLinkMode; expiry: ExpiryChoice }

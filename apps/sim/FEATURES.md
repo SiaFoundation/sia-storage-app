@@ -178,7 +178,7 @@ bun sim device expect phone --label Menu
 - When: sorting, filtering and switching gallery or list, and selecting many
   files to act on together.
 - Code: screens `Library`, `Directory`, `TagLibrary`, `Search`
-- Tests: scenarios `mobile/navigation`
+- Tests: scenarios `mobile/navigation`; integration `recent-files`
 - Phone, view settings:
 
 ```sim
@@ -461,13 +461,16 @@ dialog.
 
 ### The popover's activity tab
 
-- When: the tray popover's Activity tab, listing the newest files and whether
-  each is uploaded, Show in Finder, and the one-click share link with its options.
+- When: the tray popover's Activity tab, listing the files added most recently
+  on any device, at the time they were added there, marked "Added" or "Updated"
+  and uploaded or not, Show in Finder, and the one-click share link with its
+  options.
 - Code: files `apps/desktop/src/renderer/src/Activity.tsx`,
   `apps/desktop/src/renderer/src/activityModel.ts`,
   `apps/desktop/src/main/reveal.ts`, `apps/desktop/src/main/finderPath.ts`;
   methods `files.recent`
-- Tests: scenarios `desktop/popover-activity`
+- Check: tables `files`, column addedElsewhereAt; `call <device> files.recent <indexer> 10`
+- Tests: scenarios `desktop/popover-activity`; integration `recent-files`
 - Desktop, the tab and a link made from it:
 
 ```sh

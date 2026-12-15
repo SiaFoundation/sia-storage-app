@@ -12,7 +12,7 @@ async function libraryBefore() {
   await runMigrations(
     db,
     sortMigrations(coreMigrations).filter(
-      (m) => m.id !== migration_20261029_120000_trash_remembers_folder.id,
+      (m) => m.id < migration_20261029_120000_trash_remembers_folder.id,
     ),
   )
   const folder = (id: string, path: string, parentId: string | null = null) =>
