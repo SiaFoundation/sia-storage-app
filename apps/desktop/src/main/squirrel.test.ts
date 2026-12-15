@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, mock, spyOn } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 
@@ -18,6 +18,7 @@ const {
   FOLDER_TEARDOWN_RECORD,
   psQuoted,
   removePackageLaterScript,
+  runOutlivingRun,
   runSquirrelEvent,
   squirrelEvent,
   squirrelInstall,
@@ -367,5 +368,19 @@ describe('removing what Squirrel leaves behind', () => {
     expect(removePackageLaterScript("C:\\Users\\o'neil\\AppData\\Local\\SiaStorage")).toContain(
       `rd /s /q "C:\\Users\\o''neil\\AppData\\Local\\SiaStorage"))'`,
     )
+  })
+})
+
+describe('running a program that outlives the uninstall run', () => {
+  it('runs it from a second, detached instance of the executable, in the process group that instance leads, and waits for it', async () => {
+    const marker = join(dir, 'ran-from-detached-copy')
+    // The instance is detached, so it leads a process group of its own,
+    // which the program it starts joins.
+    await runOutlivingRun([
+      'sh',
+      '-c',
+      `[ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$PPID" ] && touch '${marker}'`,
+    ])
+    expect(existsSync(marker)).toBe(true)
   })
 })

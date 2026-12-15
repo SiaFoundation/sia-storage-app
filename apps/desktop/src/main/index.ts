@@ -47,6 +47,7 @@ import { receiveShareRequest } from './share'
 import {
   copyRemover,
   removePackageLaterScript,
+  runOutlivingRun,
   runSquirrelEvent,
   runToExit,
   squirrelEvent,
@@ -164,16 +165,17 @@ async function handleSquirrelEvent(
         Math.max(MIN_REMOVE_MS, UNINSTALL_DEADLINE_MS - process.uptime() * 1000),
       ),
     removePackageLater: async () => {
-      if (later) await powershell(later)
+      if (!later) return
+      await runOutlivingRun(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', later])
+      log.info('squirrel', 'cleanup_handoff_exited', {
+        uptimeMs: Math.round(process.uptime() * 1000),
+      })
     },
     copyRemover: async () => {
       if (later) await copyRemover(runtime, script, copyDir)
     },
   })
 }
-
-const powershell = (script: string) =>
-  runToExit('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
 
 /**
  * Squirrel kills the uninstall run 10 seconds after starting it. The folder's

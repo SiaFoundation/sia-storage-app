@@ -129,9 +129,8 @@ export async function runSquirrelEvent(
   const shortcutRemoved = settle('remove_shortcut', () =>
     steps.update([`--removeShortcut=${install.exeName}`]),
   )
-  // Node puts the programs it starts in a job that ends them when this
-  // process exits, so a step that failed must not end the run before
-  // PowerShell has had WMI start the command outside that job.
+  // Waits for every step, failed ones included, since the copy and the
+  // Update.exe removing the shortcut end with this process.
   const removed = await settle('remove_folder', steps.removeFolder)
   await Promise.all([later, copied, shortcutRemoved])
   log.info('squirrel', 'uninstalled', { folder: removed ?? 'failed' })
@@ -366,10 +365,47 @@ export function removePackageLaterScript(
 }
 
 /** Runs a program and resolves when it exits, whatever its exit code. */
-export function runToExit(command: string, args: string[]): Promise<void> {
+export function runToExit(
+  command: string,
+  args: string[],
+  options: { detached?: boolean; env?: NodeJS.ProcessEnv } = {},
+): Promise<void> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: 'ignore' })
+    const child = spawn(command, args, { windowsHide: true, stdio: 'ignore', ...options })
     child.once('exit', () => resolve())
     child.once('error', () => resolve())
+  })
+}
+
+/**
+ * Node, run by the app's own executable, that runs the program and arguments
+ * `SIA_HANDOFF` lists as JSON, hidden, and exits when it does.
+ */
+const HANDOFF =
+  "const [p,...a]=JSON.parse(process.env.SIA_HANDOFF);const c=require('child_process').spawn(p,a,{windowsHide:true,stdio:'ignore'});c.on('exit',(n)=>process.exit(n??1));c.on('error',()=>process.exit(1))"
+
+/**
+ * Runs `argv` from a second, detached instance of this process's executable
+ * running as Node, and resolves when that instance exits.
+ *
+ * Node puts the programs it starts in a job that ends them when this process
+ * exits, and Squirrel kills the uninstall run 10 seconds in, so on a slow PC
+ * the PowerShell asking WMI to start the later command was ended with
+ * nothing started. A detached program is outside Node's job and outlives
+ * the kill, and the programs it starts live as long as it does. Squirrel
+ * stops the package's programs by path only once, before the run starts,
+ * and at 10 seconds kills the run's process alone, so the instance runs
+ * from the package folder safely. PowerShell cannot be the detached program
+ * itself, since Node starts a detached program with no console and
+ * PowerShell exits at once without one, and started through cmd.exe it gets
+ * a console window of its own. The app's executable is a windowed program,
+ * so it has no console to show. This needs Electron's RunAsNode fuse left
+ * on, as the build leaves it. With it off, the instance would start as the
+ * whole app, tray and daemon included.
+ */
+export function runOutlivingRun(argv: string[]): Promise<void> {
+  return runToExit(process.execPath, ['-e', HANDOFF], {
+    detached: true,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', SIA_HANDOFF: JSON.stringify(argv) },
   })
 }
