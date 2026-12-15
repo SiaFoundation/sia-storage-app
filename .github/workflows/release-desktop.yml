@@ -233,12 +233,6 @@ jobs:
       matrix:
         runner: [windows-latest, windows-11-arm]
         context: ${{ fromJSON(inputs.tag == '' && format('["{0}"]', inputs.context) || (contains(inputs.tag, '-rc.') && '["beta"]' || '["prod","beta"]')) }}
-    env:
-      # On ARM the app's uninstall step outlasts the 10 seconds Squirrel
-      # gives it, and the install, the folder and the library were left behind.
-      # Until that is fixed, what it leaves and the errors its uninstall step
-      # logs are reported there without holding the release.
-      SIA_UNINSTALL_LEFTOVERS: ${{ matrix.runner == 'windows-11-arm' && 'report' || 'fail' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
