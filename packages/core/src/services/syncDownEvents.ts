@@ -582,6 +582,15 @@ async function processBatch(
     if (allLocalObjects.length > 0) {
       await tx.localObjects.upsertMany(allLocalObjects, { skipInvalidation: true })
     }
+    // Reads the objects just written, so it follows their upsert. A create's
+    // addedAt is the moment it arrived here, and the recent files list and the
+    // library's Date Added sort go by when the device that added the file
+    // uploaded it instead. Updates count too, since an older object of a file
+    // can reach this device in a later batch than a newer one.
+    const syncedFileIds = [...creates, ...updates]
+      .filter((e) => e.isFile)
+      .map((e) => e.fileRecord.id)
+    if (syncedFileIds.length > 0) await tx.files.recordAddedElsewhere(syncedFileIds)
 
     // Remote won the metadata, so clear the flag on those objects (locally-newer
     // and tombstoned objects are excluded above).

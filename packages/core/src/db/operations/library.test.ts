@@ -1,4 +1,4 @@
-import { insertFile } from './files'
+import { insertFile, recordAddedElsewhere } from './files'
 import {
   buildLibraryQueryParts,
   buildRecordFilter,
@@ -15,6 +15,7 @@ import {
   UNFILED_DIRECTORY_ID,
 } from './library'
 import { addTagToFile } from './tags'
+import { insertObject } from './localObjects'
 import { db, setupTestDb, teardownTestDb } from './test-setup'
 
 beforeEach(setupTestDb)
@@ -625,6 +626,36 @@ describe('querySortedFileIds', () => {
     expect(ids).toEqual(['file-a', 'file-c', 'file-b', 'file-e', 'file-d'])
   })
 
+  test('sorts a file synced from another device by when that device uploaded it, in the sorted list and its position', async () => {
+    await createTestFile('here-early', { addedAt: base + 10 })
+    await createTestFile('here-late', { addedAt: base + 30 })
+    // Synced here last, but uploaded by the device that added it at base + 20.
+    await createTestFile('synced', { addedAt: base + 90 })
+    await insertObject(db(), {
+      fileId: 'synced',
+      indexerURL: 'https://indexer.example.com',
+      id: 'obj-synced',
+      slabs: [],
+      encryptedDataKey: new Uint8Array([1]).buffer as ArrayBuffer,
+      encryptedMetadataKey: new Uint8Array([2]).buffer as ArrayBuffer,
+      encryptedMetadata: new Uint8Array([3]).buffer as ArrayBuffer,
+      dataSignature: new Uint8Array([4]).buffer as ArrayBuffer,
+      metadataSignature: new Uint8Array([5]).buffer as ArrayBuffer,
+      createdAt: new Date(base + 20),
+      updatedAt: new Date(base + 20),
+    })
+    await recordAddedElsewhere(db(), ['synced'])
+
+    for (const [sortDir, order] of [
+      ['DESC', ['here-late', 'synced', 'here-early']],
+      ['ASC', ['here-early', 'synced', 'here-late']],
+    ] as const) {
+      const opts = { sortBy: 'ADDED', sortDir } as const
+      expect(await querySortedFileIds(db(), opts, 5, 0)).toEqual(order)
+      expect(await queryFilePositionInSortedList(db(), 'synced', opts)).toBe(1)
+    }
+  })
+
   test('returns IDs in SIZE sort order', async () => {
     await createTestFile('file-a', { createdAt: base, size: 500 })
     await createTestFile('file-b', { createdAt: base + 10, size: 200 })
@@ -682,7 +713,7 @@ describe('query plans over the whole library', () => {
 
   const sorts = [
     ['DATE', 'idx_files_current_createdAt'],
-    ['ADDED', 'idx_files_current_addedAt'],
+    ['ADDED', 'idx_files_current_firstAdded'],
     ['SIZE', 'idx_files_current_size'],
     ['NAME', 'idx_files_current_nameSortKey'],
   ] as const

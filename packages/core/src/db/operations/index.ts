@@ -128,6 +128,7 @@ export {
   queryLostFileCount,
   queryLostFiles,
   queryRecentFiles,
+  recordAddedElsewhere,
   queryLostFileStats,
   queryUnsentOlderVersion,
   tombstoneUnsentOlderVersion,

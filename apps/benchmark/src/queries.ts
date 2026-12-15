@@ -80,6 +80,11 @@ export function buildQuerySpecs(
       run: () => app.library.sortedFileIds({ sortBy: 'NAME', tags: [] }, 50, 0),
     },
     {
+      name: 'sortedFileIds:added:page1',
+      category: 'pagination',
+      run: () => app.library.sortedFileIds({ sortBy: 'ADDED', tags: [] }, 50, 0),
+    },
+    {
       name: 'sortedFileIds:size:page1',
       category: 'pagination',
       run: () => app.library.sortedFileIds({ sortBy: 'SIZE', tags: [] }, 50, 0),
@@ -99,6 +104,12 @@ export function buildQuerySpecs(
       name: 'uploadStats',
       category: 'stats',
       run: () => app.stats.uploadStats(INDEXER_URL),
+    },
+
+    {
+      name: 'recentFiles',
+      category: 'list',
+      run: () => app.files.recent(INDEXER_URL, 10),
     },
 
     {

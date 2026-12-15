@@ -160,6 +160,20 @@
           }
         ]
       },
+      "sortedFileIds:added:page1": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "rows: 50",
+        "plans": [
+          {
+            "sql": "SELECT f.id FROM files f INDEXED BY idx_files_current_firstAdded WHERE f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL ORDER BY coalesce(f.addedElsewhereAt, f.addedAt) DESC, f.id DESC LIMIT ? OFFSET ?",
+            "plan": [
+              "SCAN f USING INDEX idx_files_current_firstAdded"
+            ]
+          }
+        ]
+      },
       "sortedFileIds:size:page1": {
         "reads": 1,
         "writes": 0,
@@ -181,7 +195,7 @@
         "result": "count: 45624",
         "plans": [
           {
-            "sql": "SELECT f.id, f.nameSortKey, f.size, f.createdAt, f.addedAt FROM files f WHERE f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id = ? LIMIT 1",
+            "sql": "SELECT f.id, f.nameSortKey, f.size, f.createdAt, coalesce(f.addedElsewhereAt, f.addedAt) AS addedAt FROM files f WHERE f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL AND f.id = ? LIMIT 1",
             "plan": [
               "SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?)"
             ]
@@ -310,6 +324,31 @@
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
               "CORRELATED SCALAR SUBQUERY 1",
               "SEARCH fsMeta USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)"
+            ]
+          }
+        ]
+      },
+      "recentFiles": {
+        "reads": 1,
+        "writes": 0,
+        "execs": 0,
+        "result": "rows: 10",
+        "plans": [
+          {
+            "sql": "SELECT f.id, f.name, f.type, f.size, coalesce(f.addedElsewhereAt, f.addedAt) AS addedAt, f.lostReason, d.path AS directoryPath, EXISTS (SELECT 1 FROM objects o WHERE o.fileId = f.id AND o.indexerURL = ?) AS uploaded, EXISTS (SELECT 1 FROM fs WHERE fs.fileId = f.id) AS local, (EXISTS (SELECT 1 FROM files v WHERE v.stackId = f.stackId AND v.id <> f.id AND v.kind = 'file' AND v.trashedAt IS NULL AND v.deletedAt IS NULL) OR EXISTS (SELECT 1 FROM files v INDEXED BY idx_files_trashed_stack WHERE v.stackId = f.stackId AND v.kind = 'file' AND v.trashedAt IS NOT NULL AND v.deletedAt IS NULL) OR EXISTS (SELECT 1 FROM files v INDEXED BY idx_files_trashed_name WHERE v.kind = 'file' AND v.trashedAt IS NOT NULL AND v.deletedAt IS NULL AND v.name = f.name AND coalesce(v.trashedFrom, '') = coalesce(d.path, '') AND v.trashedAt > coalesce(f.addedElsewhereAt, f.addedAt))) AS updated FROM files f INDEXED BY idx_files_current_firstAdded LEFT JOIN directories d ON d.id = f.directoryId WHERE f.kind = 'file' AND f.current = 1 AND f.trashedAt IS NULL AND f.deletedAt IS NULL ORDER BY coalesce(f.addedElsewhereAt, f.addedAt) DESC, f.id DESC LIMIT ?",
+            "plan": [
+              "SCAN f USING INDEX idx_files_current_firstAdded",
+              "SEARCH d USING INDEX sqlite_autoindex_directories_1 (id=?) LEFT-JOIN",
+              "CORRELATED SCALAR SUBQUERY 1",
+              "SEARCH o USING COVERING INDEX idx_objects_fileId_indexerURL (fileId=? AND indexerURL=?)",
+              "CORRELATED SCALAR SUBQUERY 2",
+              "SEARCH fs USING COVERING INDEX sqlite_autoindex_fs_1 (fileId=?)",
+              "CORRELATED SCALAR SUBQUERY 3",
+              "SEARCH v USING INDEX idx_files_stackId (stackId=?)",
+              "CORRELATED SCALAR SUBQUERY 4",
+              "SEARCH v USING INDEX idx_files_trashed_stack (stackId=?)",
+              "CORRELATED SCALAR SUBQUERY 5",
+              "SEARCH v USING INDEX idx_files_trashed_name (name=? AND <expr>=? AND trashedAt>?)"
             ]
           }
         ]
@@ -925,7 +964,7 @@
             "sql": "SELECT g.key AS k, f.id, f.updatedAt FROM json_each(?) g CROSS JOIN files f ON f.trashedAt = json_extract(g.value, '$[2]') AND f.name = json_extract(g.value, '$[0]') AND coalesce(f.trashedFrom, '') = json_extract(g.value, '$[1]') WHERE f.kind = 'file' AND f.trashedAt IS NOT NULL AND f.deletedAt IS NULL ORDER BY g.key, f.updatedAt DESC, f.id DESC",
             "plan": [
               "SCAN g VIRTUAL TABLE INDEX 1:",
-              "SEARCH f USING INDEX idx_files_trashed_versions (trashedAt=? AND name=?)",
+              "SEARCH f USING INDEX idx_files_trashed_name (name=? AND <expr>=? AND trashedAt=?)",
               "USE TEMP B-TREE FOR ORDER BY"
             ]
           }

@@ -1885,17 +1885,29 @@ export type RecentFileRow = {
   name: string
   type: string
   size: number
+  /**
+   * For a version another device added, when it uploaded it, or its createdAt
+   * where that is later, and otherwise when it was added here.
+   */
   addedAt: number
   directoryPath: string | null
   uploaded: number
   local: number
   lostReason: string | null
+  /**
+   * Another version of the file is live or in the trash, or a file of the same
+   * name was trashed from the same folder after this version was added, so
+   * this version reads as an edit.
+   */
+  updated: number
 }
 
 /**
  * The newest files added to this library, the current version of each,
- * newest first. `addedAt` is when the row reached this device, so a file
- * synced down from another device counts as added when it arrived.
+ * newest first. A version another device added counts from when that device
+ * uploaded it (`addedElsewhereAt`), not from when it reached this device, so a
+ * device that syncs a full account later lists those files at their own times.
+ * A saved edit is a new version, so an edited file comes back to the top.
  *
  * Uploaded means an object on `indexerURL`. An object left on an earlier
  * indexer is not a copy the current account can read.
@@ -1910,17 +1922,61 @@ export async function queryRecentFiles(
   if (!Number.isSafeInteger(limit) || limit < 0) {
     throw new Error(`The recent files limit must be a whole number, 0 or more, not ${limit}`)
   }
+  // Older versions move to the trash a day after an edit replaces them, so
+  // the version check counts the stack's trashed versions too, which stay in
+  // the stack through a rename or move of the live file. Sync down gives an
+  // older version that arrives already trashed a stackId of its own, so the
+  // last check also matches a row trashed from this file's name and folder,
+  // but only one trashed after this version was added. A file trashed whole
+  // before a new file of the same name was added is not a version of it. The
+  // hints keep both trash checks to one index seek per row listed.
   return db.getAllAsync<RecentFileRow>(
-    `SELECT f.id, f.name, f.type, f.size, f.addedAt, f.lostReason,
+    `SELECT f.id, f.name, f.type, f.size, coalesce(f.addedElsewhereAt, f.addedAt) AS addedAt,
+            f.lostReason,
             d.path AS directoryPath,
             EXISTS (SELECT 1 FROM objects o WHERE o.fileId = f.id AND o.indexerURL = ?) AS uploaded,
-            EXISTS (SELECT 1 FROM fs WHERE fs.fileId = f.id) AS local
-     FROM files f INDEXED BY idx_files_current_addedAt
+            EXISTS (SELECT 1 FROM fs WHERE fs.fileId = f.id) AS local,
+            (EXISTS (SELECT 1 FROM files v
+                     WHERE v.stackId = f.stackId AND v.id <> f.id
+                       AND v.kind = 'file' AND v.trashedAt IS NULL AND v.deletedAt IS NULL)
+             OR EXISTS (SELECT 1 FROM files v INDEXED BY idx_files_trashed_stack
+                        WHERE v.stackId = f.stackId
+                          AND v.kind = 'file' AND v.trashedAt IS NOT NULL AND v.deletedAt IS NULL)
+             OR EXISTS (SELECT 1 FROM files v INDEXED BY idx_files_trashed_name
+                        WHERE v.kind = 'file' AND v.trashedAt IS NOT NULL AND v.deletedAt IS NULL
+                          AND v.name = f.name
+                          AND coalesce(v.trashedFrom, '') = coalesce(d.path, '')
+                          AND v.trashedAt > coalesce(f.addedElsewhereAt, f.addedAt))) AS updated
+     FROM files f INDEXED BY idx_files_current_firstAdded
      LEFT JOIN directories d ON d.id = f.directoryId
      WHERE ${buildRecordFilter('f')}
-     ORDER BY f.addedAt DESC, f.id DESC
+     ORDER BY coalesce(f.addedElsewhereAt, f.addedAt) DESC, f.id DESC
      LIMIT ?`,
     indexerURL,
     limit,
+  )
+}
+
+/**
+ * Records, for files sync just brought to this device or updated, when the
+ * device that added each one uploaded it: the creation time of its earliest
+ * object on the indexer, or the file's `createdAt` where that is later, as it
+ * is for a file saved from a share link, whose object can keep the sharer's
+ * upload time. It is set only where that is earlier than the row's `addedAt`.
+ * Called after the files' objects are written, and again when an older object
+ * arrives. The time only ever moves earlier, so losing an object leaves it as
+ * it is. A file whose objects are all later than its `addedAt` was added here
+ * and keeps a null `addedElsewhereAt`.
+ */
+export async function recordAddedElsewhere(db: DatabaseAdapter, fileIds: string[]): Promise<void> {
+  if (fileIds.length === 0) return
+  await db.runAsync(
+    `UPDATE files
+     SET addedElsewhereAt =
+           max(createdAt, (SELECT min(o.createdAt) FROM objects o WHERE o.fileId = files.id))
+     WHERE id IN (SELECT value FROM json_each(?))
+       AND coalesce(addedElsewhereAt, addedAt) >
+           max(createdAt, (SELECT min(o.createdAt) FROM objects o WHERE o.fileId = files.id))`,
+    JSON.stringify(fileIds),
   )
 }

@@ -637,6 +637,7 @@ export function buildDbNamespaces(
       recalculateCurrent: (fileIds) => ops.recalculateCurrentForFileIds(db, fileIds),
       recalculateCurrentForGroups: (groups) => ops.recalculateCurrentForGroups(db, groups),
       queryNameDirGroups: (fileIds) => ops.queryNameDirGroups(db, fileIds),
+      recordAddedElsewhere: (fileIds) => ops.recordAddedElsewhere(db, fileIds),
       deleteLost: async (indexerURL) => {
         const count = await ops.deleteLostFilesAndThumbnails(db, indexerURL)
         if (count > 0) {
@@ -705,6 +706,7 @@ export function buildDbNamespaces(
           uploaded: r.uploaded === 1,
           local: r.local === 1,
           lost: !!r.lostReason,
+          updated: r.updated === 1,
         }))
       },
       restoreTrashEntries: async (entryIds) => {
