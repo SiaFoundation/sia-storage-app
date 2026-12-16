@@ -22,6 +22,3 @@ applyTo: 'packages/core/**'
   cache, since the uploader reads nothing else, and an uploaded version the mount holds
   whole has no cache copy (`src/services/localCopies.ts`). Code that asks whether a file
   is on the device reads both.
-- The Rust port in `crates/sia-storage-core` matches the SQLite schema and the indexer
-  wire format byte for byte. A schema or encoding change here that is not mirrored
-  there breaks cross-client sync.
