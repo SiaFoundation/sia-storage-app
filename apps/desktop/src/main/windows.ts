@@ -6,7 +6,14 @@
  * through `beginQuit`, the only path that sets the flag those handlers check.
  */
 
-import { BrowserWindow, screen, shell, type Rectangle, type WebContents } from 'electron'
+import {
+  BrowserWindow,
+  screen,
+  shell,
+  type Display,
+  type Rectangle,
+  type WebContents,
+} from 'electron'
 import { join } from 'node:path'
 
 import { log } from './log'
@@ -59,6 +66,8 @@ const RELOAD_WINDOW_MS = 60_000
 const BLUR_CLICK_MS = 300
 
 let mainWindow: BrowserWindow | null = null
+/** The `LAYOUT_WIDTH` the main window's page last asked for. */
+let mainWidth: number = LAYOUT_WIDTH.status
 /** Set once the renderer has reported the main window's size. Until then it is not shown. */
 let mainSized = false
 /** Someone has asked to see the main window before it had its size. */
@@ -183,6 +192,7 @@ function createMainWindow(): BrowserWindow {
     webPreferences: RENDERER_PREFERENCES,
   })
 
+  mainWidth = LAYOUT_WIDTH.status
   watchForFailure(window, 'window')
   // Not shown as soon as it can paint. It opens at a guessed size, and the
   // renderer picks between two widths and a height once it knows what it is
@@ -268,26 +278,31 @@ export function showMainWindow(): void {
 function revealMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed() || !mainSized || !showWhenSized) return
   showWhenSized = false
+  // The display it was last on may have been disconnected, resized or
+  // rescaled while it was hidden. One already showing stays where the user
+  // put it.
+  if (!mainWindow.isVisible()) fitHeight(mainWindow, { moveOnScreen: true })
   mainWindow.show()
   mainWindow.focus()
 }
 
 /**
- * Sets the main window to the width of what it is about to show. It widens
- * and narrows around its own centre, so going from onboarding to the status
- * view shrinks it in place rather than toward its left edge.
+ * Sets the main window to the width of what it is about to show, or the
+ * width of the screen where that is narrower. It widens and narrows around
+ * its own centre, so going from onboarding to the status view shrinks it in
+ * place rather than toward its left edge.
  */
 export function layoutMainWindow(sender: WebContents, layout: unknown): void {
   const window = BrowserWindow.fromWebContents(sender)
   if (!window || window !== mainWindow || window.isDestroyed()) return
   if (layout !== 'status' && layout !== 'onboarding') return
   const width = LAYOUT_WIDTH[layout]
+  if (width === mainWidth) return
+  mainWidth = width
   const bounds = window.getContentBounds()
-  if (bounds.width === width) return
-  const area = screen.getDisplayMatching(bounds).workArea
+  const display = screen.getDisplayMatching(bounds)
   const centred = Math.round(bounds.x + (bounds.width - width) / 2)
-  const x = Math.max(area.x, Math.min(centred, area.x + area.width - width))
-  window.setContentBounds({ ...bounds, x, width }, false)
+  place(window, insideArea(window, { ...bounds, x: centred, width }, display))
 }
 
 export function createPopover(): BrowserWindow {
@@ -378,7 +393,8 @@ export function togglePopover(trayBounds: Rectangle, clickedAt = Date.now()): vo
   lastTrayBounds = hasGeometry(trayBounds)
     ? trayBounds
     : { ...screen.getCursorScreenPoint(), width: 0, height: 0 }
-  placePopover(window, lastTrayBounds)
+  const height = sizeSet.get(window)?.height ?? window.getContentSize()[1]
+  place(window, popoverBounds(lastTrayBounds, height))
   fitHeight(window)
   window.show()
   window.focus()
@@ -398,13 +414,13 @@ function trayAnchor(trayBounds: Rectangle): { x: number; y: number } {
 }
 
 /**
- * Puts the popover under the tray icon, clamped to the display it is on.
+ * Where the popover goes, as content bounds of the given height: under the
+ * tray icon, clamped to the display it is on.
  *
- * Called again after a resize, because a window that grew downwards would
+ * Worked out again after a resize, because a window that grew downwards would
  * otherwise hang off the bottom of the screen.
  */
-function placePopover(window: BrowserWindow, trayBounds: Rectangle): void {
-  const height = window.getSize()[1]
+function popoverBounds(trayBounds: Rectangle, height: number): Rectangle {
   const anchor = trayAnchor(trayBounds)
   const area = screen.getDisplayNearestPoint(anchor).workArea
 
@@ -426,7 +442,7 @@ function placePopover(window: BrowserWindow, trayBounds: Rectangle): void {
       ? Math.max(area.y + POPOVER_MARGIN, bottom - height - POPOVER_GAP)
       : below
 
-  window.setPosition(x, y, false)
+  return { x, y, width: POPOVER_WIDTH, height }
 }
 
 /**
@@ -452,40 +468,104 @@ export function resizeToContent(sender: WebContents, height: number): void {
 const requestedHeight = new WeakMap<BrowserWindow, number>()
 
 /**
+ * The content size each window was last given. It is compared against rather
+ * than what Electron reports, which on Windows at a display scale such as
+ * 125% can read a pixel larger than what was set.
+ */
+const sizeSet = new WeakMap<BrowserWindow, { width: number; height: number }>()
+
+/**
+ * Sets a window's content bounds and records the size given.
+ *
+ * Every width set is the one the window is meant to have, never one read
+ * back from Electron. On Windows at a fractional display scale, Electron
+ * rounds a window up when it moves it, and the page reports its height again
+ * whenever its width changes, so a width read back and set again grows at
+ * every report until the window runs off the screen.
+ */
+function place(window: BrowserWindow, bounds: Rectangle): void {
+  sizeSet.set(window, { width: bounds.width, height: bounds.height })
+  window.setContentBounds(bounds, false)
+}
+
+/**
  * Sizes a window to the height its page asked for, within the display it is
  * on. The page reports its height only when that changes, so this runs again
  * when the window moves to another display and when the popover opens, or a
  * cap from a shorter display would stay after a move to a taller one.
+ *
+ * Only a change of size moves the window, so one the user dragged partly off
+ * the screen stays where they put it. `moveOnScreen` moves it back inside the
+ * display it is on whatever its size, for a window about to be shown.
  */
-function fitHeight(window: BrowserWindow): void {
-  const height = requestedHeight.get(window)
-  if (height === undefined) return
-  const [width, current] = window.getContentSize()
+function fitHeight(window: BrowserWindow, { moveOnScreen = false } = {}): void {
+  const requested = requestedHeight.get(window)
+  if (requested === undefined && !moveOnScreen) return
+  const bounds = window.getContentBounds()
   // Never taller than the screen leaves room for, counting the title bar the
   // OS draws outside the content, or the bottom of the page would sit under
   // the taskbar or off the screen. The page scrolls instead.
-  const frame = window.getSize()[1] - current
+  const frame = window.getSize()[1] - bounds.height
   // The popover also keeps its margin from the top and its gap from the tray.
   const inset = window === popover ? POPOVER_MARGIN + POPOVER_GAP : 0
   // The popover is sized for the tray's display. Before it is placed it can
   // still sit at its last height on a display above or below that one.
-  const area =
+  const display =
     window === popover && lastTrayBounds
-      ? screen.getDisplayNearestPoint(trayAnchor(lastTrayBounds)).workArea
-      : screen.getDisplayMatching(window.getBounds()).workArea
-  const room = area.height - frame - inset
-  const clamped = Math.max(MIN_HEIGHT, Math.min(Math.ceil(height), MAX_HEIGHT, room))
-  if (current === clamped) return
-  window.setContentSize(width, clamped, false)
-  if (window === popover && lastTrayBounds) placePopover(window, lastTrayBounds)
-  else keepOnScreen(window, area)
+      ? screen.getDisplayNearestPoint(trayAnchor(lastTrayBounds))
+      : screen.getDisplayMatching(window.getBounds())
+  const room = display.workArea.height - frame - inset - roundingSlack(display)
+  const height = Math.max(
+    MIN_HEIGHT,
+    Math.min(
+      Math.ceil(requested ?? sizeSet.get(window)?.height ?? bounds.height),
+      MAX_HEIGHT,
+      room,
+    ),
+  )
+  const width = window === popover ? POPOVER_WIDTH : mainWidth
+  const next =
+    window === popover && lastTrayBounds
+      ? popoverBounds(lastTrayBounds, height)
+      : insideArea(window, { ...bounds, width, height }, display)
+  const last = sizeSet.get(window)
+  if (!moveOnScreen && last?.width === next.width && last.height === next.height) return
+  place(window, next)
 }
 
-/** Moves a window that grew past the bottom of the work area back up into it. */
-function keepOnScreen(window: BrowserWindow, area: Rectangle): void {
-  const bounds = window.getBounds()
-  const overflow = bounds.y + bounds.height - (area.y + area.height)
-  if (overflow > 0) window.setPosition(bounds.x, Math.max(area.y, bounds.y - overflow), false)
+/**
+ * How far a window capped to the work area keeps back from its right and
+ * bottom edges. At a fractional display scale Electron can make a window one
+ * DIP larger than the size it was given, which a cap at the exact edge would
+ * leave hanging past it. The slack is a fixed amount rather than the
+ * difference Electron reports, which changes with the size and would move the
+ * cap at every fit.
+ */
+function roundingSlack(display: Display): number {
+  return Number.isInteger(display.scaleFactor) ? 0 : 1
+}
+
+/**
+ * Moves content bounds `wanted` so the window and the frame the OS draws
+ * around it sit inside the display's work area, and narrows them where the
+ * area is narrower. The height is kept, so a caller caps it first.
+ */
+function insideArea(window: BrowserWindow, wanted: Rectangle, display: Display): Rectangle {
+  const area = display.workArea
+  const slack = roundingSlack(display)
+  const outer = window.getBounds()
+  const content = window.getContentBounds()
+  const left = content.x - outer.x
+  const top = content.y - outer.y
+  const right = outer.x + outer.width - (content.x + content.width) + slack
+  const bottom = outer.y + outer.height - (content.y + content.height) + slack
+  const width = Math.min(wanted.width, area.width - left - right)
+  const x = Math.max(area.x + left, Math.min(wanted.x, area.x + area.width - right - width))
+  const y = Math.max(
+    area.y + top,
+    Math.min(wanted.y, area.y + area.height - bottom - wanted.height),
+  )
+  return { x, y, width, height: wanted.height }
 }
 
 export function hidePopover(): void {
