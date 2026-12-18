@@ -1,5 +1,27 @@
 [
   {
+    "version": "1.15.2",
+    "released": null,
+    "items": [
+      {
+        "text": "Folder moves, renames, and deletions now stay in sync across devices, so old folder names do not come back.",
+        "platforms": ["ios", "android"]
+      },
+      {
+        "text": "Date Added sorting now uses when a file was first added, so your library timeline looks right across devices.",
+        "platforms": ["ios", "android"]
+      },
+      {
+        "text": "Uploads are more reliable and faster to prepare in large libraries, including queued files and replaced versions.",
+        "platforms": ["ios", "android"]
+      },
+      {
+        "text": "File versions and sharing are more dependable, with consistent rename behavior, snapshot links, and Trash restores.",
+        "platforms": ["ios", "android"]
+      }
+    ]
+  },
+  {
     "version": "1.15.1",
     "released": "2026-11-20",
     "items": [
