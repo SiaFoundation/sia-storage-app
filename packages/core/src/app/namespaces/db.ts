@@ -767,6 +767,8 @@ export function buildDbNamespaces(
         const rows = await ops.queryFileVersions(db, normalizeName(name), directoryId)
         return rows.map((r) => ops.transformRow(r))
       },
+      stampShellSave: (name, directoryId, save) =>
+        ops.stampShellSave(db, { name: normalizeName(name), directoryId }, save),
       addVersion: async (replacesId, version) => {
         const outcome = await ops.insertNextVersion(db, replacesId, version)
         if (outcome === 'added') invalidateLibrary()
@@ -782,6 +784,25 @@ export function buildDbNamespaces(
         if (renamed.length === 0) return
         for (const renamedId of renamed) caches.fileById.invalidate(renamedId)
         invalidateLibrary()
+      },
+      applyProviderBatch: async (batch) => {
+        // Each name in a path as the library stores names.
+        const path = (p: string | null) => p && p.split('/').map(normalizeName).join('/')
+        const applied = await ops.applyProviderBatch(db, {
+          files: batch.files.map((f) => ({ ...f, to: path(f.to) })),
+          folders: batch.folders.map((f) => ({
+            ...f,
+            from: path(f.from) as string,
+            to: path(f.to),
+          })),
+        })
+        await dropUploads(applied.trashed)
+        await Promise.all(applied.failedImports.map((f) => removeFile(f)))
+        invalidateLibraryAndFolders()
+        caches.shareLinks.invalidateAll()
+        // A folder entry can fail the imports into a deleted folder or move a merged folder's.
+        if (batch.folders.length > 0) invalidateImports()
+        return applied
       },
       moveFile: async (id, dirId) => {
         const moved = await forStack(id, (tx, stack) =>

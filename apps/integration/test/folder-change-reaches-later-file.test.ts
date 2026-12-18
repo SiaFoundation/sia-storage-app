@@ -337,4 +337,30 @@ describe("A folder changed on one device, and another device's file in it that s
     expect(await laptop.getFileById('late')).toMatchObject({ trashedAt: deletedAt })
     expect(await laptop.getFileById('shared')).toMatchObject({ trashedAt: null })
   }, 60_000)
+
+  it('keeps on both devices a file the phone made in Docs before the laptop deleted Docs, once a batch puts Docs back', async () => {
+    laptop.pause()
+    await addFileIn(phone, 'early', 'Docs')
+    await pushed(phone)
+    await tick()
+    const docs = await laptop.app.directories.getByPath('Docs')
+    await laptop.app.directories.deleteAndTrashFiles(docs!.id)
+    // A storage-provider shell finds Docs put back from the Recycle Bin.
+    await laptop.app.provider.applyBatch({
+      files: [{ id: 'shared', to: 'Docs/shared.txt', at: Date.now() + 10 }],
+      folders: [],
+    })
+    laptop.resume()
+
+    await waitForCondition(async () => (await laptop.getFileById('early')) !== null, {
+      timeout: 15_000,
+      message: "The laptop receives the phone's earlier file",
+    })
+    await pushed(laptop)
+    await pushed(phone)
+    expect(await laptop.getFileById('early')).toMatchObject({ trashedAt: null })
+    expect(await laptop.readDirectoryPathForFile('early')).toBe('Docs')
+    expect(await laptop.getFileById('shared')).toMatchObject({ trashedAt: null })
+    expect(await phone.getFileById('early')).toMatchObject({ trashedAt: null })
+  }, 60_000)
 })

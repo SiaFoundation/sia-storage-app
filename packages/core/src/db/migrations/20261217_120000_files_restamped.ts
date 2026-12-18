@@ -11,8 +11,10 @@ import type { Migration } from '../types'
  * version had before the change.
  *
  *   restampedFrom  The updatedAt the row had before a folder's move or
- *                  delete stamped it, or before it was placed as a version
- *                  arriving after one, or moved up to make room for one.
+ *                  delete stamped it, or a move or delete of the file that a
+ *                  storage-provider shell's batch made and recorded, or
+ *                  before it was placed as a version arriving after one, or
+ *                  moved up to make room for one.
  *   restampedTo    The updatedAt that change gave it. restampedFrom holds
  *                  only while updatedAt still equals this, since any later
  *                  write gives the row a stamp of its own.

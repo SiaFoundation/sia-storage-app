@@ -1271,7 +1271,8 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       return { received: 0, total: null }
     },
 
-    async create(parentId, finderName, kind, srcPath) {
+    async create(parentId, finderName, kind, srcPath, saved) {
+      const { at, base } = saved ?? {}
       // Finder hands every name over decomposed. Stored and compared as given,
       // it would miss a same-name file another app added composed.
       const name = normalizeName(finderName)
@@ -1301,13 +1302,34 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       const type = (await service.fs.detectMimeType(source, name)) ?? 'application/octet-stream'
       const adopted = await fsIO.adoptFile({ id, type }, source)
       const now = Date.now()
+      let had: string | undefined
       // One transaction: the uploader scans only files with a local copy
       // recorded, so a row committed without its fs record never uploads.
       try {
         await withTransaction(async (tx) => {
-          // A same-name file from another device can carry a clock ahead of
-          // this one, and stamped at now the new row would sit behind it.
-          const [newest] = await tx.files.getVersionHistory(name, directoryId)
+          const history = await tx.files.getVersionHistory(name, directoryId)
+          const [newest] = history
+          // The version these bytes were edited from can carry a later stamp
+          // than their save, as when the shell's batch moved the file here
+          // after the save, and the bytes would then not be current.
+          const from = base ? history.find((v) => v.hash === base) : undefined
+          // A shell sends bytes again when it stopped before it heard back,
+          // and those add nothing where they are the current version, or a
+          // version made from the same save, which keeps the save's time as
+          // its createdAt whatever has stamped it since. Nor do the bytes of
+          // the version they were edited from, unedited.
+          had = history.find(
+            (v) =>
+              v.hash === adopted.hash &&
+              (v === from || (at !== undefined && (v === newest || v.createdAt === at))),
+          )?.id
+          if (had) return
+          const stamp =
+            at === undefined
+              ? // A same-name file from another device can carry a clock ahead
+                // of this one, and stamped at now the new row would sit behind it.
+                Math.max(now, (newest?.updatedAt ?? 0) + 1)
+              : await tx.files.stampShellSave(name, directoryId, { at, baseId: from?.id })
           await tx.files.create(
             {
               id,
@@ -1317,8 +1339,8 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
               size: adopted.size,
               hash: adopted.hash,
               trashedAt: null,
-              createdAt: now,
-              updatedAt: Math.max(now, (newest?.updatedAt ?? 0) + 1),
+              createdAt: at ?? now,
+              updatedAt: stamp,
               mediaAssetId: null,
               addedAt: now,
               deletedAt: null,
@@ -1336,6 +1358,14 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
         await fsIO.remove(id, type).catch(() => {})
         throw e
       }
+      if (had) {
+        await fsIO.remove(id, type)
+        const there = await itemForRow(had)
+        if (!there) throw new Error(`File ${had} could not be read back`)
+        // A stop after the first send committed can have left the mount unrecorded.
+        await recordInMount(there.id, had, adopted.size)
+        return there.contentVersion === adopted.hash ? there : { ...there, stale: true }
+      }
       // The uploader owns getting it to the indexer; this call only stages it.
       await service.uploader.enqueueByIds([id])
 
@@ -1344,7 +1374,7 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       const created = await itemForRow(id)
       if (!created) throw new Error(`Created file ${id} could not be read back`)
       await recordInMount(created.id, id, adopted.size)
-      return created
+      return created.contentVersion === adopted.hash ? created : { ...created, stale: true }
     },
 
     /**
@@ -1506,6 +1536,27 @@ export function buildProviderNamespace(deps: ProviderNamespaceDeps): AppService[
       // answered as it is.
       await getService().files.restoreTrashedVersion(id, version)
       return item(id)
+    },
+
+    async applyBatch(batch) {
+      const service = getService()
+      const applied = await service.files.applyProviderBatch(batch)
+      for (const [i, entry] of batch.files.entries()) {
+        const rowId = applied.rowIds[i]
+        if (rowId === null) continue
+        const now = await itemForRow(rowId)
+        if (!now) {
+          await service.mountCopies.delete([entry.id])
+          continue
+        }
+        if (now.id === entry.id) continue
+        // A file moved onto another's name merges into it, and the system
+        // now knows its bytes by that file's id. `rekey` finds the row by the
+        // version it holds, which after a save is not the one with the file's id.
+        const copy = await service.mountCopies.read(entry.id)
+        if (copy) await service.mountCopies.rekey(copy.fileId, now.id)
+      }
+      return { files: applied.files }
     },
   }
 }

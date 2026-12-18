@@ -389,7 +389,7 @@ export function buildWriteQuerySpecs(
     },
     // A file from another device arriving in a folder this device moved,
     // among 100,000 recorded changes. Sync-down reads the changes at the
-    // folders above the file, by index, not every one.
+    // file's own path and the folders above it, by index, not every one.
     {
       name: 'applyPathChangesToArrivals:100k',
       category: 'write',
