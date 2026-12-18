@@ -8,23 +8,23 @@
         "platforms": ["windows"]
       },
       {
-        "text": "Signing in and saving files are more reliable when your Mac starts without internet or reconnects later, with clearer status while it reconnects.",
+        "text": "On Mac, signing in and saving files are more reliable when your internet is unavailable, with clearer status messages and no empty Finder folder after sign out.",
         "platforms": ["macos"]
       },
       {
-        "text": "The Finder folder now recovers on its own if the app restarts, with fewer interruptions during long syncs.",
+        "text": "On Mac, the Finder folder now reconnects on its own and handles frequent saves more smoothly during long upload catch-up.",
         "platforms": ["macos"]
       },
       {
-        "text": "Repeated edits now upload more smoothly, sending fewer unnecessary versions while keeping your latest changes current.",
+        "text": "On Mac, file moves, renames, shared links, and version history now keep the right file version more reliably across your devices.",
         "platforms": ["macos"]
       },
       {
-        "text": "File moves, renames, shared links, and version history now keep the right file version more reliably across your devices.",
-        "platforms": ["macos"]
+        "text": "Activity now shows when changes actually happened, incoming files follow your latest folder changes, and connecting this device gives clearer approval guidance.",
+        "platforms": ["macos", "windows"]
       },
       {
-        "text": "The Sia Storage logo now keeps its colours in the light theme.",
+        "text": "On Windows with display scaling, the status popover and app window now stay on screen, and the logo keeps its colours in light theme.",
         "platforms": ["macos", "windows"]
       }
     ]

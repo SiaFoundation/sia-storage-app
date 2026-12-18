@@ -1,11 +1,19 @@
 {
-  "version": "0.0.3-rc.2",
+  "version": "0.0.3-rc.3",
   "sinceCandidate": {
-    "from": "0.0.3-rc.1",
+    "from": "0.0.3-rc.2",
     "items": [
       {
-        "text": "Updated the light theme so the Sia Storage logo keeps its colours.",
+        "text": "Activity now shows the original change time, incoming files follow your latest folder moves and renames, connect approval is easier to reopen or retry, and scaled Windows displays keep the status popover and app window on screen.",
         "platforms": ["macos", "windows"]
+      },
+      {
+        "text": "On Windows, install now works per user without administrator access, adds your library folder in File Explorer, keeps itself up to date, and uses Sia Foundation signing.",
+        "platforms": ["windows"]
+      },
+      {
+        "text": "On Mac, signing out no longer leaves an empty Finder folder behind.",
+        "platforms": ["macos"]
       }
     ]
   },
@@ -13,27 +21,27 @@
     "from": "0.0.2",
     "items": [
       {
-        "text": "On Windows, try a standard install without administrator access and confirm your library appears in File Explorer, auto-updates stay working, and app signing is shown correctly.",
+        "text": "On Windows, install now works per user without administrator access, adds your library folder in File Explorer, keeps itself up to date, and uses Sia Foundation signing.",
         "platforms": ["windows"]
       },
       {
-        "text": "On macOS, test starting offline, reconnecting, and saving in Finder while disconnected to confirm sign-in and uploads recover cleanly with clearer status.",
+        "text": "On Mac, signing in and saving files are more reliable when internet is unavailable, with clearer connection status and no empty Finder folder after sign out.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, verify the Finder folder recovers after an app restart and stays responsive during long syncs.",
+        "text": "On Mac, the Finder folder now reconnects on its own and handles frequent saves more smoothly during long upload catch-up.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, repeatedly edit the same file and confirm uploads are batched more smoothly while preserving the newest save and version history.",
+        "text": "On Mac, file moves, renames, shared links, and version history now keep the right file version more reliably across your devices.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, test folder moves, renames, shared links, and restoring older versions to confirm the expected file version is kept across devices.",
-        "platforms": ["macos"]
+        "text": "Across the app, activity timing now matches when changes were made, incoming files follow your latest folder changes, and connect approval is easier to reopen or retry.",
+        "platforms": ["macos", "windows"]
       },
       {
-        "text": "Check the light theme to confirm the Sia Storage logo keeps its colours.",
+        "text": "On Windows with display scaling, the status popover and app window now stay on screen, and the logo keeps its colours in light theme.",
         "platforms": ["macos", "windows"]
       }
     ]
