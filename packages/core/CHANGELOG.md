@@ -1,3 +1,13 @@
+## 0.0.24 (2026-12-18)
+
+### Features
+
+- `files.recent` and the library's `ADDED` sort give a file another device added the time that device uploaded it, rather than the time it reached this device, and `files.recent` reports it in `addedAt`. Its new `updated` field is true when another version of the file is live or in the trash. Sync down records that upload time through the new `files.recordAddedElsewhere`.
+
+### Fixes
+
+- A file another device put in a folder before this device deleted, renamed or moved that folder follows the change when it syncs here, instead of bringing the folder back at its old path.
+
 ## 0.0.23 (2026-12-08)
 
 ### Features
