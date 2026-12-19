@@ -28,6 +28,8 @@
  *  7. Otherwise: deleted on its own, at the time it was deleted or left the
  *     root, or that of the gone folder its last journal record puts it in.
  * An item with no row, not taken by 4 or 5:
+ *  8. One whose reference number is a deleted row's: put back from the
+ *     Recycle Bin.
  *  9. A folder: nothing of its own. The library makes it where a file ends
  *     up in it.
  *  10. A file: a new file, whose bytes are put at its path at its last write
@@ -159,6 +161,9 @@ export function compare(
   const byRef = new Map(placed.map((row) => [row.ref, row]))
   /** Each compared row's reference number, by its id, the one it took from its placeholder included. */
   const refOf = new Map(placed.map((row) => [row.id, row.ref]))
+  const deleted = new Map(
+    rows.flatMap((row) => (row.state === 'deleted' && row.ref ? [[row.ref, row]] : [])),
+  )
   const parentRef = (row: Row) => (row.parentId === null ? folder.root : refOf.get(row.parentId))
   /**
    * Whether a present row's item has another folder or name now. Where the
@@ -260,7 +265,11 @@ export function compare(
   const taken = new Set<string>()
   // A placeholder with no row is another item's copy, as a program's backup is.
   const free = (item: FolderNode) =>
-    !item.directory && !item.id && !byRef.has(item.ref) && !taken.has(item.ref)
+    !item.directory &&
+    !item.id &&
+    !byRef.has(item.ref) &&
+    !deleted.has(item.ref) &&
+    !taken.has(item.ref)
   // Rules 4 and 5 look a file up by its folder and name, and by its
   // creation time, rather than look through every item for every gone row.
   const byName = new Map<string, FolderNode[]>()
@@ -322,13 +331,35 @@ export function compare(
     } else file(row, null, goneAt(row.ref))
   }
 
-  // Rules 9 and 10.
+  /**
+   * When `item` came to its path: its own last rename, or the put-back of a
+   * folder above it, which leaves no record of its own for what is in it.
+   * Its own rename can be older than the delete the put-back undoes, which
+   * the library would then keep it in.
+   */
+  const arrived = (item: FolderNode) => {
+    const moved = [times(item.ref)?.renamed]
+    for (let up = items.get(item.parent); up; up = items.get(up.parent)) {
+      if (deleted.has(up.ref)) moved.push(times(up.ref)?.renamed)
+    }
+    return latest(...moved)
+  }
+
+  // Rules 8 to 10.
   for (const item of items.values()) {
     if (byRef.has(item.ref) || taken.has(item.ref) || out.has(item.ref) || !examinedItem(item))
       continue
-    // A file moved in has no write record since, only its move.
-    if (!item.directory && item.changed) {
-      put(item, latest(times(item.ref)?.written, times(item.ref)?.renamed))
+    const back = deleted.get(item.ref)
+    if (back && back.directory === item.directory) {
+      // A folder above it with a row that moved since counts too, or another
+      // device's version saved before that move stays where the file was.
+      if (!item.directory) file(back, item.path, latest(arrived(item), ...moves(item, true)))
+      // Its bytes, where they changed, as rule 3 puts them.
+      if (!item.directory && item.changed) put(item, times(item.ref)?.written, back.version)
+      plan.rows.push({ id: back.id, to: item.path })
+    } else if (!item.directory && item.changed) {
+      // A file moved in has no write record since, only its move.
+      put(item, latest(times(item.ref)?.written, arrived(item)))
     }
   }
   return plan

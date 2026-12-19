@@ -36,23 +36,25 @@
  * is everything in a folder that is left out. Two items the library gave each
  * other's paths both keep the path they had. A rename to a path over 1,023
  * characters from the drive's root, which its callback cannot carry, is sent
- * by the rebuild it calls for. A file put back from the Recycle Bin once the
- * daemon was told of its delete is taken back out of the library's trash by
- * the version it holds. Where the trash no longer holds that version, it is
- * sent as a new file, or removed where its bytes are not on this PC. A
- * backup a program leaves of a file it saved by swapping a new one in is
- * sent as a new file if it is still there a moment later. A path the file
- * system holds and Windows cannot name is left as it is. A file added to the
- * library on this PC outside the folder cannot be read here until it has
- * uploaded. A folder the library moved while a program holds a file in it
- * open stays where it is until the next rebuild. A save that keeps a file's
- * number, size and time, made once the file's previous save was sent and
- * before that version has uploaded, is not seen, since Windows has no mark of
- * its own left to show it. Nor is one made to any file in the instant
- * between the check for a save and the file's removal when the library drops
- * it, or in the instant between a file's last USN check and the update
- * marking it. Signing out, and
- * a reset of the library, take the folder down as `teardown.ts` says. A
+ * by the rebuild it calls for. The Recycle Bin keeps a file sent to it as a
+ * plain file, and deletes one whose bytes are not on this PC outright. A file
+ * put back from it is known by its NTFS reference number, which the row of a
+ * deleted item keeps for as long as the library's trash keeps a file, and is
+ * taken back out of the library's trash by the version it held, or kept as
+ * the item where the library has it live. Where the trash no longer holds
+ * that version, it is sent as a new file. A backup a program leaves of a file
+ * it saved by swapping a new one in is sent as a new file if it is still
+ * there a moment later. A path the file system holds and Windows cannot name
+ * is left as it is. A file added to the library on this PC outside the folder
+ * cannot be read here until it has uploaded. A folder the library moved
+ * while a program holds a file in it open stays where it is until the next
+ * rebuild. A save that keeps a file's number, size and time, made once the
+ * file's previous save was sent and before that version has uploaded, is not
+ * seen, since Windows has no mark of its own left to show it. Nor is one
+ * made to any file in the instant between the check for a save and the
+ * file's removal when the library drops it, or in the instant between a
+ * file's last USN check and the update marking it. Signing out, and a reset
+ * of the library, take the folder down as `teardown.ts` says. A
  * program's lock and temporary files (`~$*`, `*.tmp`), a browser's download in
  * progress (`*.crdownload`, `*.part`) and Explorer's own files
  * (`desktop.ini`, `Thumbs.db`) stay on this PC.
@@ -83,6 +85,7 @@ import {
   WORKING_SET_ID,
 } from '@siastorage/core/types'
 import { anchorLibrary } from '@siastorage/core/app/providerAnchor'
+import { TRASH_AUTO_PURGE_AGE } from '@siastorage/core/config'
 import { logger } from '@siastorage/logger'
 import type { MountRequestFrame } from '@siastorage/node-adapters/mountLink'
 import { Callback, type CloudEvent, type CloudFiles, type Placeholder } from './cloudFiles'
@@ -553,6 +556,22 @@ export function createFolder({
       ...(read.ref && !other ? read : { ref: row?.ref ?? '', born: row?.born ?? '' }),
       state,
     })
+  }
+
+  /**
+   * Makes the plain file or folder at `rel` the placeholder of `row`'s item
+   * again, where the item has none in the folder: one put back from the
+   * Recycle Bin, which strips the placeholder and keeps the reference number
+   * the row records. A file is out of sync naming no signature, so its bytes
+   * are compared with the version once it is the item's again.
+   */
+  function reclaim(row: Row, rel: string): boolean {
+    const path = abs(rel)
+    if (byId.has(row.id) || byRel.has(key(rel)) || cloud.placeholder(path)) return false
+    const stat = statSync(path, { throwIfNoEntry: false })
+    if (!stat || !inside(path) || stat.isDirectory() !== row.directory) return false
+    if (!row.directory && !cloud.attributes(path)?.hydrated) return false
+    return cloud.convert(path, [row.id, row.version].join('\n'), row.directory)
   }
 
   /** The id of the folder holding `rel`, sending the daemon a folder it has not heard of. */
@@ -1184,7 +1203,7 @@ export function createFolder({
         refusedChange()
         throw e
       })
-      for (const inside of gone) agreed.drop(inside.id)
+      for (const inside of gone) agreed.markDeleted(inside.id)
       return logger.info('folder', 'trashed', { id: entry.id })
     }
     forget(entry)
@@ -1260,7 +1279,20 @@ export function createFolder({
     // A junction or link made in the folder to somewhere else. Sending it
     // would add a library folder for it and upload what it points at.
     if (!within(realpathSync.native(root), path)) return
-    const held = unhold(rel) ?? cloud.placeholder(path)
+    let held = unhold(rel) ?? cloud.placeholder(path)
+    // A file put back from the Recycle Bin is known by its reference number:
+    // by its deleted row where its delete was sent, and by its row where the
+    // delete is still on hold.
+    const ref = held ? '' : refAndBorn(path).ref
+    const back =
+      agreed.deleted(ref) ??
+      queue
+        .map((change) => (change.gone ? agreed.get(change.entry.id) : undefined))
+        .find((row) => row?.ref === ref)
+    // Not a folder, which is sent as a new folder below either way, and made
+    // the placeholder of a folder the library no longer has it would be
+    // removed at the next rebuild if that send failed.
+    if (ref && back && !back.directory && reclaim(back, rel)) held = cloud.placeholder(path)
     if (held) {
       const { id } = parseIdentity(held.identity)
       const deleted = queue.find((change) => change.gone && change.entry.id === id)
@@ -1307,10 +1339,16 @@ export function createFolder({
         const entry: Entry = { id, rel, directory: false, version, sent }
         if (held.inSync) entry.sent = signature(path)
         index(entry)
-        agree(entry, restored)
         // The library puts it back where it was deleted from, and where it
-        // was put back here is the user's choice.
-        if (restored.parentId !== (await parentId(rel)) || restored.name !== basename(rel)) {
+        // was put back here is the user's choice. Its row names that place
+        // before the rename is sent. The place it was deleted from can be a
+        // folder the library made again, which has no row, and a row there
+        // would not be compared, so a stop before the rename would leave a
+        // later delete or move of the file unsent. As for a rename the
+        // daemon refuses, the library then keeps the restore.
+        const parent = await parentId(rel)
+        agree(entry, { parentId: parent, name: basename(rel) })
+        if (restored.parentId !== parent || restored.name !== basename(rel)) {
           await rename(entry, rel)
         }
         // Another device's version, taken while the file was deleted here.
@@ -1320,6 +1358,8 @@ export function createFolder({
         if (cloud.attributes(path)?.hydrated) changed()
         return
       }
+      // Sent as a new file below where no trash holds the version.
+      if (agreed.get(id)?.state === 'deleted') agreed.drop(id)
       // The rest, a backup among them, are new files and folders. That
       // includes a file whose version is no longer in the library's trash.
       // One with no bytes has nothing to send or to read.
@@ -1539,7 +1579,7 @@ export function createFolder({
     for (const { entry } of deleted) {
       if (byId.has(entry.id)) continue
       await daemon('trash', entry.id).then(
-        () => agreed.drop(entry.id),
+        () => agreed.markDeleted(entry.id),
         (e) => {
           logger.error('folder', 'trash_failed', { id: entry.id, error: e })
           refused = true
@@ -1556,6 +1596,17 @@ export function createFolder({
     library = anchorLibrary(anchor)
     linked = true
     agreed.adopt(library)
+    // A plain file with a row's reference number, as one the Recycle Bin
+    // stripped and that was put back, holds the row's version unless it was
+    // edited since, and the missed-changes pass sends only bytes that changed.
+    unedited.clear()
+    for (const row of agreed.all()) {
+      const at = row.ref && !row.directory ? seen.items.get(row.ref) : undefined
+      if (!at || at.directory || at.id || row.state === 'pending') continue
+      // One renamed or deleted since the folder was read counts as changed.
+      const { hash } = await hashOf(abs(at.rel)).catch(() => ({ hash: '' }))
+      if (hash === row.version) unedited.add(at.ref)
+    }
     const listing = async () => {
       const next = await listLibrary()
       if (link !== detached) throw new Error('The daemon changed while the folder was listed')
@@ -1591,12 +1642,20 @@ export function createFolder({
     // Listed again once the daemon has what was done here, which the first
     // list would otherwise undo.
     if (sentChanges) ({ items, anchor } = await listing())
+    // A file or folder the Recycle Bin stripped and that was put back is its
+    // row's item again, whether it was put back before its delete was sent
+    // or the pass placed its deleted row again. The pass sends no bytes for
+    // one that holds its version, and the scan would send it as a new file.
     const listed = new Set(items.map((item) => item.id))
+    reclaimPlaced(listed)
     await agreed.batch(async () => {
       // An item neither listed nor in the folder: one the library dropped
       // while the provider was not running, or one whose placeholder was
-      // never made, as where `apply` found its path taken.
+      // never made, as where `apply` found its path taken. A deleted item's
+      // row stays for as long as the library's trash keeps a file.
+      const now = Date.now()
       for (const row of agreed.all()) {
+        if (row.state === 'deleted' && now - (row.deletedAt ?? 0) < TRASH_AUTO_PURGE_AGE) continue
         if (!listed.has(row.id) && !byId.has(row.id)) agreed.drop(row.id)
       }
       await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
@@ -1627,6 +1686,27 @@ export function createFolder({
     byId.set(item.id, entry)
   }
 
+  /**
+   * Makes each plain file or folder at a placed row's reference number that
+   * row's item again, where the library lists the item. The library's trash
+   * holds no folders, so a folder put back with no file in it has none, and
+   * made its placeholder it would be removed as an item the library dropped.
+   * Left plain, the scan sends it as a new folder.
+   */
+  function reclaimPlaced(listed: ReadonlySet<string>): void {
+    for (const row of agreed.all()) {
+      const at =
+        row.state === 'placed' && row.ref && listed.has(row.id)
+          ? seen.items.get(row.ref)
+          : undefined
+      // A file whose put failed, whose row the batch moved to it, waits for
+      // the next start, as `unput` says.
+      if (!at || unput.has(key(at.rel)) || !reclaim(row, at.rel)) continue
+      index({ id: row.id, rel: at.rel, directory: row.directory, version: row.version, sent: '' })
+      at.id = row.id
+    }
+  }
+
   /** Every item of the library, and the anchor its change feed goes on from. */
   async function listLibrary(): Promise<{ items: ProviderItem[]; anchor: string }> {
     const items: ProviderItem[] = []
@@ -1655,7 +1735,10 @@ export function createFolder({
     items: new Map(),
   }
 
-  /** The folder for `sendMissedChanges`, with whether each placeholder's bytes changed. */
+  /** The reference numbers of the plain files that hold their row's version, as `refresh` found them. */
+  const unedited = new Set<string>()
+
+  /** The folder for `sendMissedChanges`, with whether each file's bytes changed. */
   function snapshot(): FolderSnapshot {
     for (const item of seen.items.values()) {
       const entry = item.id ? byId.get(item.id) : undefined
@@ -1669,6 +1752,7 @@ export function createFolder({
       if (row === undefined || (row && row.ref !== '' && row.ref !== item.ref)) {
         item.changed = cloud.attributes(abs(item.rel))?.hydrated === true
       }
+      if (unedited.has(item.ref)) item.changed = false
     }
     return seen
   }
@@ -2209,7 +2293,7 @@ export function createFolder({
     if (current && current !== entry) return
     if (change.to && !change.gone) return rename(entry, change.to)
     await daemon('trash', entry.id)
-    agreed.drop(entry.id)
+    agreed.markDeleted(entry.id)
     logger.info('folder', 'trashed', { id: entry.id })
   }
 
