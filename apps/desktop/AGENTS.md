@@ -78,10 +78,18 @@ data directory through `@siastorage/logger`. It keeps where each item was when
 the folder and the library last agreed in `provider/<mount id>.db` in the same
 directory. Sign-out deletes it with the rest.
 
-`folder.ts` decides everything, against the `CloudFiles` interface, and its
-tests run with Windows stood in for, on a file system that ignores case as
-macOS's does by default. `cloudFiles.ts`, `shim.c` and `syncRoot.ts` run only
-on Windows, where the scenarios in `apps/sim/scenarios/windows` cover them.
+`folder.ts` decides what to do about each change, against the `CloudFiles`
+interface. What was done while the provider was not running is found by
+`stateDiff.ts` and sent by `missedChanges.ts`. Their tests run with Windows
+stood in for, on a file system that ignores case as macOS's does by default.
+`cloudFiles.ts`, `shim.c`, `syncRoot.ts` and `journal.ts`'s `openJournal` run
+only on Windows, where the scenarios in `apps/sim/scenarios/windows` cover
+them.
+
+`testing/` holds what only tests load. `randomPass.ts` runs the missed-changes
+pass against a real core library over seeded random sequences of what a person
+does in the folder and checks the library afterwards, and `bun run --cwd
+apps/desktop test:random` runs it for as many seeds as asked.
 
 Opening a placeholder to read its data makes Windows fetch the whole file
 first, through the provider. From the provider's own thread that open waits on

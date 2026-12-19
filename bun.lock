@@ -68,6 +68,7 @@
         "zod": "4.6.7",
       },
       "devDependencies": {
+        "@siastorage/sdk-mock": "workspace:*",
         "@siastorage/sim": "workspace:*",
         "@tailwindcss/vite": "4.3.3",
         "@types/bun": "1.4.3",

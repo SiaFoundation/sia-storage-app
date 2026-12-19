@@ -17,11 +17,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import type { ProviderItem } from '@siastorage/core/types'
+import { dirname, join } from 'node:path'
+import type { ProviderBatch, ProviderItem } from '@siastorage/core/types'
+import { library as coreLibrary, listItems, R, receive, journalOver } from './testing/randomPass'
 import { Callback, type CloudEvent, type CloudFiles } from './cloudFiles'
 import { createFolder, prune, signature } from './folder'
-import { openAgreedState, type Row, type AgreedState } from './agreedState'
+import type { JournalRecord } from './journal'
+import { openAgreedState, type AgreedState, rowPaths } from './agreedState'
 
 /*
  * The folder's logic against a real directory, with Windows stood in for by
@@ -229,6 +231,8 @@ describe('the File Explorer folder', () => {
   let calls: unknown[][]
   /** What the folder and the library agreed on, in a file that outlives each folder `start` makes. */
   let agreed: AgreedState
+  /** When the test began. A time the missed-changes pass sent since is the start's own, for a change the journal gives none. */
+  let began = 0
   /** The bytes the daemon holds for a file, served to a read and replaced by a save. */
   let stored: Map<string, Buffer>
   let fails: Set<string>
@@ -252,6 +256,8 @@ describe('the File Explorer folder', () => {
   let whileRenaming: (() => void) | undefined
   /** The id the daemon gives the next file sent as new, where it is a new version of an item at that name. */
   let createdAs: string | undefined
+  /** Another device's later version, for the daemon to keep bytes sent with a time as a past version behind. */
+  let createdBehind: string | undefined
   /** The content version of each file in the library's trash by id, with the files a folder took there. */
   let inTrash: Map<string, string>
   /** Each item in the trash as it was when it went, which a restore puts back. */
@@ -264,24 +270,63 @@ describe('the File Explorer folder', () => {
   }
 
   const abs = (rel: string) => join(root, rel)
+  /**
+   * The volume's change journal, stood in for in the tests that start over
+   * a folder changed while the provider was not running, and null, as for a
+   * volume with no journal, everywhere else. A test notes the records NTFS
+   * would write as it changes the folder (`noted`), and the provider reads
+   * them through the journal reader.
+   */
+  let records: JournalRecord[] | null = null
+  /**
+   * Notes NTFS's record of `reasons` for the file or folder at `rel`, which
+   * can lead out of the folder, made at `time`: after a rename, a write or a
+   * make, and before a delete.
+   */
+  const noted = (rel: string, reasons: number, time: number) =>
+    records?.push({
+      ref: String(statSync(abs(rel)).ino),
+      parent: String(statSync(dirname(abs(rel))).ino),
+      time,
+      reasons,
+    })
+  /** Where the journal is now, as the provider's checkpoint reads it. */
+  const position = () => ({ journal: '1', usn: String((records?.length ?? 0) + 1) })
   const called = (method: string) => calls.filter(([m]) => m === method).map(([, ...args]) => args)
   /**
-   * Each call made to the daemon, in words: `create file dir:d/a.txt`,
+   * Each call made to the daemon, in words: `create file dir:d/a.txt`, with
+   * `at <time>`, or `at start` for the time the start began, for a put of
+   * the missed-changes pass,
    * `write a over v1` with the version the bytes were edited from,
    * `rename a to b.txt`, `trash a`. A create or write that carries no
    * staged file says `without bytes`.
    */
   const told = () =>
     calls.map(([method, ...args]) => {
+      const when = (t: unknown) =>
+        typeof t === 'number' && t >= began && t <= Date.now() ? 'at start' : `at ${t}`
       const at = (parent: unknown, name: unknown) => (parent ? `${parent}/${name}` : `${name}`)
       const bytes = (staged: unknown) => (typeof staged === 'string' ? '' : ' without bytes')
       switch (method) {
-        case 'create':
-          return `create ${args[2]} ${at(args[0], args[1])}${args[2] === 'dir' ? '' : bytes(args[3])}`
+        case 'create': {
+          const timed = args[4] ? ` ${when((args[4] as { at: number }).at)}` : ''
+          return `create ${args[2]} ${at(args[0], args[1])}${args[2] === 'dir' ? '' : bytes(args[3])}${timed}`
+        }
         case 'write':
           return `write ${args[0]} over ${args[2]}${bytes(args[1])}`
         case 'rename':
           return `rename ${args[0]} to ${at(args[1], args[2])}`
+        case 'applyBatch': {
+          const { files, folders } = args[0] as ProviderBatch
+          return [
+            ...files.map(
+              (f) => `${f.id} ${f.to === null ? 'deleted' : `to ${f.to}`} ${when(f.at)}`,
+            ),
+            ...folders.map(
+              (f) => `${f.from} ${f.to === null ? 'deleted' : `to ${f.to}`} ${when(f.at)}`,
+            ),
+          ].join(', ')
+        }
         default:
           return [method, ...args].join(' ')
       }
@@ -313,12 +358,27 @@ describe('the File Explorer folder', () => {
           return { items: library, anchor: listedFrom }
         case 'create': {
           const [parentId, name, kind, staged] = args as [string | null, string, string, string?]
-          const id = createdAs ?? (kind === 'dir' ? `dir:${name}` : `new-${name}`)
+          // A file at a name the library has a file at is that file's next version.
+          const there = library.find(
+            (i) => i.kind === kind && i.name === name && i.parentId === parentId,
+          )
+          const id =
+            createdAs ??
+            (kind === 'dir' ? `dir:${name}` : (args[4] !== undefined && there?.id) || `new-${name}`)
           createdAs = undefined
           if (staged) stored.set(id, take(staged))
-          return kind === 'dir'
-            ? dir(id, name, { parentId })
-            : item(id, name, { parentId, uploaded: false, contentVersion: 'local-1' })
+          const made =
+            kind === 'dir'
+              ? dir(id, name, { parentId })
+              : item(id, name, { parentId, uploaded: false, contentVersion: 'local-1' })
+          if (args[4] !== undefined && createdBehind) {
+            const current = { ...made, contentVersion: createdBehind, uploaded: true }
+            library = [...library.filter((i) => i.id !== id), current]
+            return { ...current, stale: true }
+          }
+          // Bytes with their time, as the missed-changes pass sends them, are in the next list.
+          if (args[4] !== undefined) library = [...library.filter((i) => i.id !== id), made]
+          return made
         }
         case 'write': {
           const [id, staged] = args as [string, string]
@@ -348,6 +408,54 @@ describe('the File Explorer folder', () => {
             ? [...library.filter((i) => i.id !== id && i.id !== mergedInto), renamed]
             : library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
           return renamed
+        }
+        case 'applyBatch': {
+          const { files, folders } = args[0] as ProviderBatch
+          // The library as the batch leaves it, by path, with a folder made
+          // where a file ends up in one it does not have.
+          const pathOf = (i: ProviderItem): string => {
+            const up = library.find((d) => d.id === i.parentId)
+            return up ? `${pathOf(up)}/${i.name}` : i.name
+          }
+          const folderAt = (path: string): string | null => {
+            if (path === '') return null
+            const there = library.find((i) => i.kind === 'dir' && pathOf(i) === path)
+            if (there) return there.id
+            const name = path.slice(path.lastIndexOf('/') + 1)
+            const made = dir(`dir:${name}`, name, {
+              parentId: folderAt(path.slice(0, Math.max(path.lastIndexOf('/'), 0))),
+            })
+            library = [...library, made]
+            return made.id
+          }
+          const place = (id: string, to: string | null) => {
+            if (to === null) {
+              library = library.filter(
+                (i) =>
+                  i.id !== id &&
+                  !pathOf(i).startsWith(
+                    `${pathOf(library.find((d) => d.id === id) ?? item(id, ''))}/`,
+                  ),
+              )
+              return
+            }
+            const parentId = folderAt(to.slice(0, Math.max(to.lastIndexOf('/'), 0)))
+            const name = to.slice(to.lastIndexOf('/') + 1)
+            // Out of the trash, for a file put back.
+            const binned = trashedAs.get(id)
+            if (binned && inTrash.delete(id)) library = [...library, binned]
+            library = library.map((i) => (i.id === id ? { ...i, parentId, name } : i))
+          }
+          for (const f of folders) {
+            const there = library.find((i) => i.kind === 'dir' && pathOf(i) === f.from)
+            if (there) place(there.id, f.to)
+          }
+          for (const f of files) place(f.id, f.to)
+          return {
+            files: files.map((f) =>
+              library.some((i) => i.id === f.id) || f.to === null ? 'applied' : 'missing',
+            ),
+          }
         }
         case 'fetchRange': {
           const [id, dest, offset, length] = args as [string, string, number, number]
@@ -416,6 +524,7 @@ describe('the File Explorer folder', () => {
       daemon,
       agreed,
       renameHoldMs: holdMs,
+      journal: records ? journalOver(records) : undefined,
     })
     return folder
   }
@@ -582,6 +691,7 @@ describe('the File Explorer folder', () => {
   const moveUsn = (path: string) => windows.record(path)
 
   beforeEach(() => {
+    began = Date.now()
     base = mkdtempSync(join(tmpdir(), 'windows-folder-'))
     root = join(base, 'Sia Storage')
     handoffDir = join(base, 'handoff')
@@ -604,8 +714,10 @@ describe('the File Explorer folder', () => {
     whileWriting = undefined
     whileRenaming = undefined
     createdAs = undefined
+    createdBehind = undefined
     inTrash = new Map()
     trashedAs = new Map()
+    records = null
   })
 
   /**
@@ -621,15 +733,10 @@ describe('the File Explorer folder', () => {
    * version is the one the library lists for it. Answers each row that breaks it.
    */
   function rowsDisagree(): string[] {
-    const all = new Map(agreed.all().map((row) => [row.id, row]))
-    const pathOf = (row: Row, depth = 0): string | undefined => {
-      if (row.parentId === null) return row.name
-      const parent = all.get(row.parentId)
-      const dir = parent && depth < all.size ? pathOf(parent, depth + 1) : undefined
-      return dir === undefined ? undefined : join(dir, row.name)
-    }
+    const all = agreed.all()
+    const pathOf = rowPaths(all)
     const wrong: string[] = []
-    for (const row of all.values()) {
+    for (const row of all) {
       if (row.state !== 'placed') continue
       const rel = pathOf(row)
       const there = rel === undefined ? undefined : statSync(abs(rel), { throwIfNoEntry: false })
@@ -816,7 +923,8 @@ describe('the File Explorer folder', () => {
       await start([item('a', 'a.txt')])
       rmSync(abs('a.txt'))
       await folder.handle('dropped')
-      expect(readdirSync(root)).toEqual(['a.txt'])
+      expect(readdirSync(root)).toEqual([])
+      expect(told()).toContain('a deleted at start')
 
       fails.add('list')
       await expect(folder.handle('dropped')).rejects.toThrow()
@@ -1408,7 +1516,7 @@ describe('the File Explorer folder', () => {
         calls.length = 0
         await folder.refresh()
 
-        expect(called('write').map(([id]) => id)).toEqual(['a'])
+        expect(called('create').map(([, name]) => name)).toEqual(['a.txt'])
         expect(readFileSync(abs('a.txt'), 'utf8')).toBe('saved here')
       })
     })
@@ -1642,6 +1750,10 @@ describe('the File Explorer folder', () => {
         },
         sends: ['list workingset'],
         sent: false,
+        // The missed-changes pass sends it, at the time the start began where there
+        // is no journal, and lists the library again after.
+        created: 'create file a.txt at start',
+        then: ['list workingset'],
       },
       {
         name: 'in a rebuild against a library a reset replaced, once the save was sent and before it uploaded',
@@ -1655,7 +1767,19 @@ describe('the File Explorer folder', () => {
       },
     ])(
       "sends as a new file one saved here and not uploaded when another device's delete or a reset drops it, and does not take it out of the trash ($name)",
-      async ({ drop, sends, sent }) => {
+      async ({
+        drop,
+        sends,
+        sent,
+        created = 'create file a.txt',
+        then = [],
+      }: {
+        drop: () => Promise<unknown>
+        sends: readonly string[]
+        sent: boolean
+        created?: string
+        then?: readonly string[]
+      }) => {
         await start([item('a', 'a.txt')])
         await read('a', 'a.txt', 'old!')
         write('a.txt', 'saved here and never sent')
@@ -1666,7 +1790,7 @@ describe('the File Explorer folder', () => {
 
         await drop()
 
-        expect(told()).toEqual([...sends, 'create file a.txt'])
+        expect(told()).toEqual([...sends, created, ...then])
         expect(stored.get('new-a.txt')?.toString()).toBe('saved here and never sent')
         expect(windows.of(abs('a.txt'))?.identity).toStartWith('new-a.txt\nlocal-1\n')
       },
@@ -2618,11 +2742,20 @@ describe('the File Explorer folder', () => {
             remove('a', 'docs/a.txt'),
             mv('docs/a.txt~', 'docs/a.txt'),
             () => void (library = [dir('dir:d', 'docs'), swapped]),
+            // The library answers the put's folder with the one it has.
+            () => void (createdAs = 'dir:d'),
             () => folder.detach(),
             rebuild,
             holdsEnd,
           ],
-          sends: [...swapSent, 'list workingset', 'write a over saved-2'],
+          // The comparison at the reconnect puts the bytes as the item's next version.
+          sends: [
+            ...swapSent,
+            'list workingset',
+            'create dir docs',
+            'create file dir:d/a.txt at start',
+            'list workingset',
+          ],
           holds: { a: 'first save' },
         },
         {
@@ -2856,7 +2989,7 @@ describe('the File Explorer folder', () => {
       expect(readFileSync(abs('a.txt'), 'utf8')).toBe('old!')
 
       await folder.refresh()
-      expect(called('write')).toHaveLength(1)
+      expect(called('create')).toHaveLength(1)
     })
 
     describe('renames, sent in the order they were made', () => {
@@ -3104,7 +3237,7 @@ describe('the File Explorer folder', () => {
     describe('when a file is trashed, and when it is not', () => {
       it.each<Case>([
         {
-          name: 'trashes a deleted file, and a deleted folder and each file in it, which Windows deletes first',
+          name: 'trashes a deleted file, and a deleted folder with the files in it, whose deletes Windows makes first',
           items: [
             dir('dir:d', 'docs'),
             item('a', 'a.txt', { parentId: 'dir:d' }),
@@ -3116,8 +3249,9 @@ describe('the File Explorer folder', () => {
             deleted('a', join('docs', 'a.txt')),
             deleted('dir:d', 'docs'),
           ],
-          // A folder's trash goes once the files' that were queued before it have.
-          sends: ['trash b', 'trash a', 'trash dir:d'],
+          // A folder's trash goes once the trashes queued before it have, save
+          // its own files', which the folder's trash takes.
+          sends: ['trash b', 'trash dir:d'],
         },
         {
           name: 'trashes a file renamed and then deleted when nothing takes its place',
@@ -3158,15 +3292,23 @@ describe('the File Explorer folder', () => {
           shows: {},
         },
         {
-          name: 'brings a file back at the next page when the daemon refuses its delete, by a rebuild to the library',
+          name: 'sends a delete the daemon refused again by the rebuild the next page calls for',
           steps: [
             () => fails.add('trash'),
             remove('a', 'a.txt'),
             holdsEnd,
-            page([item('a', 'a.txt')]),
+            () => fails.delete('trash'),
+            page([]),
           ],
-          sends: ['trash a', 'list workingset', 'mountChanged'],
-          shows: { 'a.txt': 'a\nv1' },
+          sends: [
+            'trash a',
+            'list workingset',
+            'a deleted at start',
+            'list workingset',
+            'list workingset',
+            'mountChanged',
+          ],
+          shows: {},
         },
         {
           name: 'neither sends a new file nor trashes a file at a path Windows cannot name',
@@ -3182,30 +3324,42 @@ describe('the File Explorer folder', () => {
           sends: [],
         },
         {
-          name: 'does not trash a file found gone that a rebuild finds renamed',
+          name: 'sends a file found gone that a rebuild finds renamed as a rename',
           steps: [mv('a.txt', 'b.txt'), examine('a.txt'), rebuild, holdsEnd],
-          sends: ['list workingset'],
-          shows: { 'a.txt': 'a\nv1' },
+          sends: ['list workingset', 'a to b.txt at start', 'list workingset', 'list workingset'],
+          shows: { 'b.txt': 'a\nv1' },
         },
         {
-          name: 'does not trash a file renamed while callbacks were lost',
+          name: 'sends a file renamed while callbacks were lost as a rename',
           steps: [
             mv('a.txt', 'b.txt'),
             // As the provider's loop does: the callbacks it took, then the paths that changed.
             () => Promise.all([folder.handle('dropped'), folder.examine('a.txt')]),
           ],
-          sends: ['list workingset', 'mountChanged'],
-          shows: { 'a.txt': 'a\nv1' },
+          sends: [
+            'list workingset',
+            'a to b.txt at start',
+            'list workingset',
+            'list workingset',
+            'mountChanged',
+          ],
+          shows: { 'b.txt': 'a\nv1' },
         },
         {
-          name: "gives a file back the library's name when its rename's callback carries no path",
+          name: 'sends a rename whose callback carries no path by the rebuild it calls for',
           steps: [
             mv('a.txt', 'b.txt'),
             () => event(Callback.renamed, 'a', 'b.txt', { path: '' }),
             examine('a.txt'),
           ],
-          sends: ['list workingset', 'mountChanged'],
-          shows: { 'a.txt': 'a\nv1' },
+          sends: [
+            'list workingset',
+            'a to b.txt at start',
+            'list workingset',
+            'list workingset',
+            'mountChanged',
+          ],
+          shows: { 'b.txt': 'a\nv1' },
         },
       ])('$name', play)
     })
@@ -3459,7 +3613,6 @@ describe('the File Explorer folder', () => {
         listed.mockRestore()
       }
     })
-
     describe('the rows of what the folder and the library agreed on', () => {
       /** Each row, as `id parent/name version state`. */
       const kept = () =>
@@ -3840,11 +3993,20 @@ describe('the File Explorer folder', () => {
   })
 
   describe('starting again over a folder that is already there', () => {
-    it('finds its placeholders, and sends a save and a new file made while it was not running', async () => {
+    /** When the changes made while the provider was not running were made. */
+    const T = 1_800_000_000_000
+
+    beforeEach(() => {
+      records = []
+    })
+
+    it('finds its placeholders, and sends a save and a new file made while it was not running, each at its time', async () => {
       await start([item('a', 'a.txt'), item('b', 'b.txt')])
       await read('a', 'a.txt', 'old!')
       write('a.txt', 'saved while away')
+      noted('a.txt', R.write, T)
       writeFileSync(abs('made.txt'), 'made while away')
+      noted('made.txt', R.create | R.write, T + 1)
 
       await start([item('a', 'a.txt'), item('b', 'b.txt')])
 
@@ -3866,6 +4028,43 @@ describe('the File Explorer folder', () => {
       expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv9', hydrated: false })
     })
 
+    it("has Windows fetch another device's later version where the daemon keeps a save made while it was not running as a past version", async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while away')
+      noted('a.txt', R.write, T)
+      createdBehind = 'v2'
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`create file a.txt at ${T}`)
+      expect(stored.get('a')?.toString()).toBe('saved while away')
+      expect(windows.of(abs('a.txt'))).toMatchObject({ identity: 'a\nv2', hydrated: false })
+    })
+
+    it('sends a save made during the start with no time, not with the time of the earlier save made while closed', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while closed')
+      noted('a.txt', R.write, T)
+      createdBehind = 'v2'
+
+      restart()
+      const root = agreed.rootRef.bind(agreed)
+      spyOn(agreed, 'rootRef').mockImplementationOnce(() => {
+        // The comparison has read the journal, and the bytes are not sent yet.
+        write('a.txt', 'saved during the start')
+        noted('a.txt', R.write, Date.now())
+        return root()
+      })
+      await folder.refresh()
+
+      expect(told()).toContain('create file a.txt')
+      expect(told()).not.toContain(`create file a.txt at ${T}`)
+      endsUnsettled('the daemon stand-in takes bytes sent with no time as a new file')
+    })
+
     it('does not send a file waiting to upload again each time it starts', async () => {
       await start([item('a', 'a.txt')])
       await read('a', 'a.txt', 'old!')
@@ -3879,12 +4078,6 @@ describe('the File Explorer folder', () => {
     })
 
     it.each<{ name: string; before: ProviderItem[]; between?: () => void; after: ProviderItem[] }>([
-      {
-        name: "takes the library's name for a file renamed while it was not running",
-        before: [item('a', 'a.txt')],
-        between: () => renameSync(abs('a.txt'), abs('renamed-here.txt')),
-        after: [item('a', 'a.txt')],
-      },
       {
         name: 'makes a placeholder for an item the library put where one it dropped was, while it was not running',
         before: [item('x', 'a.txt')],
@@ -3902,6 +4095,45 @@ describe('the File Explorer folder', () => {
       await start(after)
 
       expect(shown()).toEqual({ 'a.txt': `${after[0].id}\nv1` })
+    })
+
+    it('sends a rename made while it was not running at its time', async () => {
+      await start([item('a', 'a.txt')])
+      renameSync(abs('a.txt'), abs('renamed-here.txt'))
+      noted('renamed-here.txt', R.newName, T)
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a to renamed-here.txt at ${T}`)
+      expect(shown()).toEqual({ 'renamed-here.txt': 'a\nv1' })
+    })
+
+    it('sends no delete for what is in a folder it cannot read, and keeps its rows', async () => {
+      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+      fs.chmodSync(abs('docs'), 0o000)
+      try {
+        restart()
+        await folder.refresh()
+      } finally {
+        fs.chmodSync(abs('docs'), 0o755)
+      }
+
+      expect(called('applyBatch')).toEqual([])
+      expect(agreed.get('a')?.state).toBe('placed')
+    })
+
+    it('leaves the held deletes of files in a folder that is gone to the rebuild, which sends them with the folder’s delete', async () => {
+      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+      noted('docs/a.txt', R.delete, T)
+      noted('docs', R.delete, T)
+      rmSync(abs('docs'), { recursive: true })
+      await event(Callback.deleted, 'a', join('docs', 'a.txt'))
+
+      await folder.refresh()
+
+      expect(called('trash')).toEqual([])
+      expect(told()).toContain(`a deleted at ${T}, docs deleted at ${T}`)
     })
 
     it('rebuilds past an entry it cannot read, such as a link to nothing', async () => {
@@ -3934,30 +4166,777 @@ describe('the File Explorer folder', () => {
       expect(await folder.answer('list', [])).toEqual(['b'])
     })
 
-    it('sends a backup left from a swap save before a restart as a new file, and trashes only that file when it is deleted', async () => {
+    it('takes a backup left from a save by replacement before a restart as the file renamed, by its reference number, and the new file as new', async () => {
       await start([item('a', 'a.txt')])
       await read('a', 'a.txt', 'old!')
       // The program renamed the original to its backup and put the new file
       // in its place while the provider was not running.
       renameSync(abs('a.txt'), abs('a.bak'))
+      noted('a.bak', R.newName, T)
       writeFileSync(abs('a.txt'), 'swapped in')
-      createdAs = 'a'
+      noted('a.txt', R.create | R.write, T + 1)
 
       library = [item('a', 'a.txt')]
       restart()
       await folder.refresh()
-      // The backup is sent in the scan or in a step after it, by which of the
-      // two files the folder lists first.
       await settled()
+
+      expect(told()).toContain(`a to a.bak at ${T}`)
       expect(called('create')).toEqual([
-        [null, 'a.txt', 'file', expect.any(String)],
-        [null, 'a.bak', 'file', expect.any(String)],
+        [null, 'a.txt', 'file', expect.any(String), { at: T + 1, base: null }],
       ])
+      expect(shown()).toMatchObject({ 'a.bak': 'a\nv1' })
+    })
+    it('takes the new file as the save, and the backup as a new file, where it stopped after marking the backup of a save by replacement', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      // A save that has not uploaded, so the backup is the only copy of it.
+      write('a.txt', 'first save')
+      await folder.examine('a.txt')
+      calls.length = 0
+      folder.detach()
+      // What a stop between marking the backup and sending the new file
+      // leaves: the row still has the backup's reference number.
+      renameSync(abs('a.txt'), abs('a.bak'))
+      noted('a.bak', R.newName, T)
+      windows.cloud.update(abs('a.bak'), {
+        identity: '\nsaved-1',
+        size: 0,
+        createdAt: 0,
+        modifiedAt: 0,
+        directory: false,
+        inSync: false,
+      })
+      writeFileSync(abs('a.txt'), 'swapped in')
+      noted('a.txt', R.create | R.write, T + 1)
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told().filter((line) => !line.startsWith('list'))).toEqual([
+        `create file a.txt at ${T + 1}`,
+        'create file a.bak',
+      ])
+      expect(shown()).toMatchObject({
+        'a.txt': expect.stringMatching(/^a\n/),
+        'a.bak': expect.stringMatching(/^new-a.bak\n/),
+      })
+      expect(readFileSync(abs('a.bak'), 'utf8')).toBe('first save')
+    })
+
+    it('sends each file of a folder made while it was not running once, at its own time', async () => {
+      await start([item('a', 'a.txt')])
+      mkdirSync(abs('n'))
+      noted('n', R.create, T)
+      for (const [i, name] of ['n/x.txt', 'n/y.txt', 'z.txt'].entries()) {
+        writeFileSync(abs(name), name)
+        noted(name, R.create | R.write, T + 1 + i)
+      }
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told().filter((line) => line.startsWith('create'))).toEqual([
+        'create dir n',
+        `create file dir:n/x.txt at ${T + 1}`,
+        `create file dir:n/y.txt at ${T + 2}`,
+        `create file z.txt at ${T + 3}`,
+      ])
+      expect(shown()).toMatchObject({
+        n: 'dir:n\ndir:n',
+        'n/x.txt': expect.stringMatching(/^new-x.txt\n/),
+      })
+    })
+
+    it.each<{
+      name: string
+      items: ProviderItem[]
+      refused: string
+      change: () => Promise<void>
+      sends: string
+    }>([
+      {
+        name: 'a file rename',
+        items: [item('a', 'a.txt')],
+        refused: 'rename',
+        change: async () => {
+          renameSync(abs('a.txt'), abs('c.txt'))
+          noted('c.txt', R.newName, T)
+          await event(Callback.renamed, 'a', 'c.txt')
+          await renamesSent()
+        },
+        sends: `a to c.txt at ${T}`,
+      },
+      {
+        name: 'a folder rename',
+        items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+        refused: 'rename',
+        change: async () => {
+          renameSync(abs('docs'), abs('papers'))
+          noted('papers', R.newName, T)
+          await event(Callback.renamed, 'dir:d', 'papers').catch(() => {})
+        },
+        sends: `docs to papers at ${T}`,
+      },
+      {
+        name: 'a folder delete',
+        items: [dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })],
+        refused: 'trash',
+        change: async () => {
+          noted('docs/a.txt', R.delete, T)
+          noted('docs', R.delete, T)
+          rmSync(abs('docs'), { recursive: true })
+          await event(Callback.deleted, 'dir:d', 'docs', { identity: 'dir:d\ndir:d' }).catch(
+            () => {},
+          )
+        },
+        sends: `docs deleted at ${T}`,
+      },
+    ])('sends $name the daemon refused at the next start, past a checkpoint', async (c) => {
+      await start(c.items)
+      fails.add(c.refused)
+      await c.change()
+      fails.delete(c.refused)
+
+      await folder.checkpoint(position())
+      restart()
+      await folder.refresh()
+
+      expect(told().join('\n')).toContain(c.sends)
+    })
+
+    it('sends a delete made in a folder it could not read once it can, past a checkpoint', async () => {
+      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+      noted('docs/a.txt', R.delete, T)
+      rmSync(abs('docs/a.txt'))
+      fs.chmodSync(abs('docs'), 0o000)
+      try {
+        restart()
+        await folder.refresh()
+        await folder.checkpoint(position())
+      } finally {
+        fs.chmodSync(abs('docs'), 0o755)
+      }
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a deleted at ${T}`)
+    })
+
+    it('trashes a file sent to the Recycle Bin while closed at the time it left, where it is put back after the start read the folder', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), join(base, 'recycled'))
+      noted('../recycled', R.newName, T)
+      whileListing = () => {
+        whileListing = undefined
+        renameSync(join(base, 'recycled'), abs('a.txt'))
+        noted('a.txt', R.newName, T + 10)
+      }
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a deleted at ${T}`)
+    })
+
+    it('keeps a file saved by replacement while it ran, keeping a backup it deleted later, and sends no delete for it at the next start', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), abs('a.bak'))
+      noted('a.bak', R.newName, T - 100)
+      await event(Callback.renamed, 'a', 'a.bak')
+      writeFileSync(abs('a.txt'), 'swapped in')
+      noted('a.txt', R.create | R.write, T - 99)
+      await folder.examine('a.txt')
+      await renamesSent()
+      // The backup is sent as a new file once the hold has passed again.
+      await Bun.sleep(30)
+      await settled()
+      noted('a.bak', R.delete, T)
+      const backup = windows.of(abs('a.bak'))?.identity ?? ''
       rmSync(abs('a.bak'))
-      await folder.examine('a.bak')
+      await event(Callback.deleted, backup.split('\n')[0], 'a.bak', { identity: backup })
+      await renamesSent()
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told().join('\n')).not.toContain('a deleted')
+      expect(readFileSync(abs('a.txt'), 'utf8')).toBe('swapped in')
+    })
+
+    it('sends a rename and a file made at the old name as they are, where it stopped as the daemon took an earlier rename of the file', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      // As the daemon takes the rename, the file is renamed on and a file is
+      // made at its name, and the provider stops before their callbacks.
+      whileRenaming = () => {
+        whileRenaming = undefined
+        renameSync(abs('c.txt'), abs('d.txt'))
+        noted('d.txt', R.newName, T)
+        writeFileSync(abs('c.txt'), 'made here')
+        noted('c.txt', R.create | R.write, T + 1)
+      }
+      renameSync(abs('a.txt'), abs('c.txt'))
+      noted('c.txt', R.newName, T - 1)
+      await event(Callback.renamed, 'a', 'c.txt')
+      await renamesSent()
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`a to d.txt at ${T}`)
+      expect(told()).toContain(`create file c.txt at ${T + 1}`)
+      expect(stored.get('a')).toBeUndefined()
+    })
+
+    it('sends a rename made while it was not running of a file saved by replacement while it ran', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      noted('a.txt', R.delete, T - 100)
+      rmSync(abs('a.txt'))
+      await event(Callback.deleted, 'a', 'a.txt')
+      writeFileSync(abs('a.txt'), 'swapped in')
+      noted('a.txt', R.create | R.write, T - 99)
+      await folder.examine('a.txt')
+      await renamesSent()
+      renameSync(abs('a.txt'), abs('b.txt'))
+      noted('b.txt', R.newName, T)
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`a to b.txt at ${T}`)
+      expect(Object.keys(shown())).toEqual(['b.txt'])
+    })
+
+    it('sends a rename made while a start read the library, where the provider stopped before its callback', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      let once = true
+      whileListing = () => {
+        if (!once) return
+        once = false
+        renameSync(abs('a.txt'), abs('c.txt'))
+        noted('c.txt', R.newName, T)
+      }
+      restart()
+      await folder.refresh()
+      whileListing = undefined
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`a to c.txt at ${T}`)
+      expect(Object.keys(shown())).toEqual(['c.txt'])
+    })
+
+    it('sends a rename made while a start read the library at the next start, where the daemon refused it', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      let once = true
+      let renamed: Promise<void> | undefined
+      whileListing = () => {
+        if (!once) return
+        once = false
+        renameSync(abs('a.txt'), abs('c.txt'))
+        noted('c.txt', R.newName, T)
+        renamed = event(Callback.renamed, 'a', 'c.txt')
+      }
+      restart()
+      fails.add('rename')
+      await folder.refresh()
+      whileListing = undefined
+      await renamed?.catch(() => {})
+      await renamesSent()
+      fails.delete('rename')
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`a to c.txt at ${T}`)
+    })
+
+    it('puts the other files and ends the start where the daemon refuses one, and keeps the journal position for the next start', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      const saved = agreed.position()
+      writeFileSync(abs('bad.txt'), 'x')
+      noted('bad.txt', R.create | R.write, T)
+      writeFileSync(abs('good.txt'), 'y')
+      noted('good.txt', R.create | R.write, T + 1)
+      // Refused as the pass puts it, and the scan that ends the start leaves it.
+      whileCreating = () => {
+        if (calls.at(-1)?.[2] === 'bad.txt') throw new Error('refused')
+      }
+      library = [item('a', 'a.txt'), item('b', 'b.txt')]
+      restart()
+
+      await folder.refresh()
+
+      expect(told()).toContain(`create file good.txt at ${T + 1}`)
+      expect(Object.keys(shown())).toContain('b.txt')
+      expect(agreed.position()).toEqual(saved)
+      expect(agreed.savedPut()).toBeNull()
+      endsUnsettled('the file the daemon refused waits for the next start')
+    })
+
+    it('sends nothing done while a start whose batch the daemon refused waits to be tried again, and the next start sends it with its time', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      renameSync(abs('a.txt'), abs('b.txt'))
+      noted('b.txt', R.newName, T)
+      fails.add('applyBatch')
+      restart()
+      await expect(folder.refresh()).rejects.toThrow('applyBatch failed')
+      fails.delete('applyBatch')
+      renameSync(abs('b.txt'), abs('c.txt'))
+      noted('c.txt', R.newName, T + 1)
+      await event(Callback.renamed, 'a', 'c.txt')
       await renamesSent()
 
-      expect(called('trash')).toEqual([['new-a.bak']])
+      expect(called('rename')).toEqual([])
+      calls.length = 0
+      await folder.refresh()
+
+      expect(told()).toContain(`a to c.txt at ${T + 1}`)
+    })
+
+    it('sends nothing for a folder renamed while a start whose batch the daemon refused waits to be tried again, and the next start sends it with its time', async () => {
+      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+      renameSync(abs('docs/a.txt'), abs('docs/b.txt'))
+      noted('docs/b.txt', R.newName, T)
+      fails.add('applyBatch')
+      restart()
+      await expect(folder.refresh()).rejects.toThrow('applyBatch failed')
+      fails.delete('applyBatch')
+      renameSync(abs('docs'), abs('papers'))
+      noted('papers', R.newName, T + 1)
+      await event(Callback.renamed, 'dir:d', 'papers')
+      await settled()
+
+      expect(called('rename')).toEqual([])
+      calls.length = 0
+      await folder.refresh()
+
+      expect(told().join(', ')).toContain(`docs to papers at ${T + 1}`)
+    })
+
+    it('makes a folder a start made and stopped before it finished again at its old place, empty, where it was moved while the app was closed, and leaves the files where they were moved', async () => {
+      await start([item('a', 'a.txt')])
+      mkdirSync(abs('docs'))
+      noted('docs', R.create, T)
+      writeFileSync(abs('docs/n.txt'), 'made while closed')
+      noted('docs/n.txt', R.create | R.write, T + 1)
+      // The start stops once it has put the file, before the rebuild that
+      // places the folder its put made.
+      let lists = 0
+      whileListing = () => {
+        if (++lists === 2) throw new Error('stopped')
+      }
+      restart()
+      await expect(folder.refresh()).rejects.toThrow('stopped')
+      whileListing = undefined
+      expect(agreed.get('dir:docs')?.state).toBe('pending')
+      renameSync(abs('docs'), abs('moved'))
+      noted('moved', R.newName, T + 2)
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(readdirSync(abs('docs'))).toEqual([])
+      expect(readdirSync(abs('moved'))).toEqual(['n.txt'])
+      expect(readFileSync(abs('moved/n.txt'), 'utf8')).toBe('made while closed')
+    })
+
+    it('sends a change the journal gives no time as made when the start began, before it read the folder', async () => {
+      records = null
+      await start([item('a', 'a.txt')])
+      renameSync(abs('a.txt'), abs('b.txt'))
+      let readAt = 0
+      whileListing = () => {
+        if (readAt) return
+        readAt = Date.now()
+        // Any change made from here on is later than the batch's.
+        Bun.sleepSync(2)
+      }
+      restart()
+      await folder.refresh()
+
+      const [[batch]] = called('applyBatch') as [ProviderBatch][]
+      expect(batch.files).toEqual([{ id: 'a', to: 'b.txt', at: expect.any(Number) }])
+      expect(batch.files[0].at).toBeLessThanOrEqual(readAt)
+    })
+
+    it('sends a backup kept from a save by replacement as a new file at the next start, where the daemon refused it and the file it backs up was deleted since', async () => {
+      await start([item('a', 'a.txt'), item('b', 'b.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      renameSync(abs('a.txt'), abs('a.bak'))
+      noted('a.bak', R.newName, T - 100)
+      await event(Callback.renamed, 'a', 'a.bak')
+      writeFileSync(abs('a.txt'), 'swapped in')
+      noted('a.txt', R.create | R.write, T - 99)
+      // Refused as the backup is sent once the hold has passed again.
+      fails.add('create')
+      await folder.examine('a.txt')
+      await renamesSent()
+      await Bun.sleep(30)
+      await settled()
+      fails.delete('create')
+      noted('a.txt', R.delete, T)
+      rmSync(abs('a.txt'))
+      await event(Callback.deleted, 'a', 'a.txt')
+      await renamesSent()
+      library = library.filter((i) => i.id !== 'a')
+      calls.length = 0
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`create file a.bak at ${T - 100}`)
+      expect(readFileSync(abs('a.bak'), 'utf8')).toBe('old!')
+    })
+
+    it('brings back the version the library has at the old name and sends the renamed file as new, where a file saved by replacement while closed is renamed as the start reads the library', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      rmSync(abs('a.txt'))
+      writeFileSync(abs('a.txt'), 'saved')
+      noted('a.txt', R.create | R.write, T)
+      whileListing = () => {
+        if (!existsSync(abs('a.txt')) || windows.of(abs('a.txt'))) return
+        renameSync(abs('a.txt'), abs('b.txt'))
+        noted('b.txt', R.newName, T + 1)
+      }
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(shown()).toEqual({ 'a.txt': 'a\nv1', 'b.txt': expect.stringMatching(/^new-b\.txt\n/) })
+      expect(stored.get('new-b.txt')?.toString()).toBe('saved')
+    })
+
+    it('brings back the version the library has at the old name and sends the renamed file as new, where a file saved by replacement while closed whose put failed at the start is renamed while the app runs, before the next start', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      await read('a', 'a.txt', 'old!')
+      rmSync(abs('a.txt'))
+      writeFileSync(abs('a.txt'), 'saved')
+      noted('a.txt', R.create | R.write, T)
+      fails.add('create')
+      restart()
+      await folder.refresh()
+      await settled()
+      fails.delete('create')
+
+      renameSync(abs('a.txt'), abs('b.txt'))
+      noted('b.txt', R.newName, T + 1)
+      await folder.examine('a.txt')
+      await folder.examine('b.txt')
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(shown()).toEqual({ 'a.txt': 'a\nv1', 'b.txt': expect.stringMatching(/^new-b\.txt\n/) })
+      expect(stored.get('new-b.txt')?.toString()).toBe('saved')
+    })
+
+    it('puts a file saved while it was not running in a folder another device trashed meanwhile, by the path of its folder', async () => {
+      await start([
+        dir('dir:d', 'docs'),
+        item('a', 'a.txt', { parentId: 'dir:d' }),
+        item('b', 'b.txt'),
+      ])
+      await folder.checkpoint(position())
+      await read('a', 'docs/a.txt', 'old!')
+      write('docs/a.txt', 'edited while closed')
+      noted('docs/a.txt', R.write, T)
+      // The library refuses a file put into a folder id it no longer has, as core does.
+      whileCreating = () => {
+        const [, parent, , kind] = calls.at(-1) as [string, string | null, string, string]
+        if (kind === 'file' && parent && !library.some((i) => i.id === parent)) {
+          throw new Error('No directory with that id')
+        }
+      }
+      library = [item('b', 'b.txt'), item('c', 'c.txt')]
+      restart()
+
+      await folder.refresh()
+      await settled()
+
+      expect(told()).toContain(`create file dir:docs/a.txt at ${T}`)
+      expect(Object.keys(shown())).toContain('c.txt')
+      expect(readFileSync(abs('docs/a.txt'), 'utf8')).toBe('edited while closed')
+    })
+
+    it('keeps a library file named like a temporary file through a start with no journal, and sends no delete for it', async () => {
+      records = null
+      await start([item('t', 'notes.tmp'), item('b', 'b.txt')])
+
+      restart()
+      await folder.refresh()
+
+      expect(told().join(', ')).not.toContain('t deleted')
+      expect(called('restore')).toEqual([])
+      expect(Object.keys(shown())).toEqual(['b.txt', 'notes.tmp'])
+    })
+
+    it('keeps a library file named like a temporary file through a start whose journal lists it', async () => {
+      await start([item('t', '~$Budget.xlsx'), item('b', 'b.txt')])
+      await read('t', '~$Budget.xlsx', 'data')
+      noted('~$Budget.xlsx', R.write, T)
+
+      restart()
+      await folder.refresh()
+
+      expect(told().join(', ')).not.toContain('t deleted')
+      expect(called('restore')).toEqual([])
+    })
+
+    it('keeps a library file named like a temporary file through a start with no journal, against a real core library', async () => {
+      records = null
+      mkdirSync(join(base, 'core'))
+      const lib = await coreLibrary(join(base, 'core'))
+      const hash = versionOf('data')
+      const file = { id: 't', name: 'notes.tmp', directory: '', hash, updatedAt: T, createdAt: T }
+      await receive(lib, [file])
+      const provider = lib.app.provider as unknown as Record<string, (...a: unknown[]) => unknown>
+      const core = async <T>(method: string, ...args: unknown[]) => {
+        calls.push([method, ...args])
+        return (await provider[method]?.(...args)) as T
+      }
+      const over = () => {
+        agreed?.close()
+        agreed = openAgreedState(join(base, 'data', 'agreed.db'))
+        folder = createFolder({ root, handoffDir, cloud: windows.cloud, daemon: core, agreed })
+      }
+      over()
+      await folder.refresh()
+      calls.length = 0
+
+      over()
+      await folder.refresh()
+
+      expect(called('applyBatch')).toEqual([])
+      expect(called('restore')).toEqual([])
+      expect(Object.keys(shown())).toEqual(['notes.tmp'])
+      // The library the row check after this test reads.
+      library = await listItems(lib)
+    })
+
+    it("keeps both names in the library where a folder is renamed here only by letter case while the app is closed and another device later saves a file in it under the old name, and shows this PC's name with this PC's file", async () => {
+      records = []
+      mkdirSync(join(base, 'core'))
+      const lib = await coreLibrary(join(base, 'core'))
+      const mine = versionOf('mine')
+      await receive(lib, [
+        { id: 'a', name: 'n3.txt', directory: 'G2', hash: mine, updatedAt: T, createdAt: T },
+      ])
+      const provider = lib.app.provider as unknown as Record<string, (...a: unknown[]) => unknown>
+      const core = async <T>(method: string, ...args: unknown[]) => {
+        calls.push([method, ...args])
+        return (await provider[method]?.(...args)) as T
+      }
+      const over = () => {
+        agreed?.close()
+        agreed = openAgreedState(join(base, 'data', 'agreed.db'))
+        folder = createFolder({
+          root,
+          handoffDir,
+          cloud: windows.cloud,
+          daemon: core,
+          agreed,
+          journal: journalOver(records ?? []),
+        })
+      }
+      over()
+      await folder.refresh()
+      renameSync(abs('G2'), abs('g2'))
+      noted('g2', R.newName, T + 1_000)
+      await receive(lib, [
+        {
+          id: 'b',
+          name: 'n3.txt',
+          directory: 'G2',
+          hash: versionOf('theirs'),
+          updatedAt: T + 2_000,
+          createdAt: T,
+        },
+      ])
+
+      over()
+      await folder.refresh()
+
+      library = await listItems(lib)
+      const pathOf = (i: ProviderItem): string => {
+        const up = library.find((d) => d.id === i.parentId)
+        return up ? `${pathOf(up)}/${i.name}` : i.name
+      }
+      const at = (path: string) => library.find((i) => pathOf(i) === path)
+      expect(library.map(pathOf).sort()).toEqual(['G2', 'G2/n3.txt', 'g2', 'g2/n3.txt'])
+      expect(at('G2/n3.txt')?.contentVersion).toBe(versionOf('theirs'))
+      expect(at('g2/n3.txt')?.contentVersion).toBe(mine)
+      expect(shown()).toEqual({
+        g2: `${at('g2')?.id}\n${at('g2')?.contentVersion}`,
+        'g2/n3.txt': `${at('g2/n3.txt')?.id}\n${mine}`,
+      })
+    })
+
+    it('leaves a save whose put fails at a start to the next start, which sends it with its time, and keeps the journal position until then', async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while closed')
+      noted('a.txt', R.write, T)
+      const saved = agreed.position()
+      fails.add('create')
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(called('write')).toEqual([])
+      expect(agreed.position()).toEqual(saved)
+      fails.delete('create')
+      calls.length = 0
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`create file a.txt at ${T}`)
+      expect(stored.get('a')?.toString()).toBe('saved while closed')
+    })
+
+    it("sends no save of bytes whose put failed at a start where another device's later version comes in that start, and sends a save made after it", async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while closed')
+      noted('a.txt', R.write, T)
+      fails.add('create')
+      library = [item('a', 'a.txt', { contentVersion: 'v2', modifiedAt: T + 60_000 })]
+
+      restart()
+      await folder.refresh()
+      await settled()
+
+      expect(called('write')).toEqual([])
+      write('a.txt', 'saved again while running')
+      await folder.examine('a.txt')
+      expect(told()).toContain('write a over v1')
+      expect(stored.get('a')?.toString()).toBe('saved again while running')
+      endsUnsettled('the file whose put failed waits for the next start')
+    })
+
+    it("sends a save made while closed again over the version it was edited from, where the start before stopped during its put and another device's later version of the same size is at its path", async () => {
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while closed')
+      noted('a.txt', R.write, T)
+      const size = statSync(abs('a.txt')).size
+      const row = agreed.get('a')
+      if (!row) throw new Error('No row for a')
+      // Stopped after the put was saved and before the daemon took the bytes.
+      const version = versionOf('saved while closed')
+      agreed.setSavedPut({ ref: row.ref, born: row.born, path: 'a.txt', at: T, size, version })
+      library = [item('a', 'a.txt', { contentVersion: 'v2', size, modifiedAt: T + 60_000 })]
+
+      restart()
+      await folder.refresh()
+
+      expect(called('create').map((c) => c[4])).toEqual([{ at: T, base: 'v1' }])
+      endsUnsettled('the daemon stand-in keeps no past versions')
+    })
+
+    it('sends a rename made while closed of a file saved by replacement whose put failed at the start before, with the bytes the put did not send', async () => {
+      records = null
+      await start([item('a', 'a.txt')])
+      await read('a', 'a.txt', 'old!')
+      rmSync(abs('a.txt'))
+      writeFileSync(abs('a.txt'), 'saved while closed')
+      fails.add('create')
+      restart()
+      await folder.refresh()
+      fails.delete('create')
+      renameSync(abs('a.txt'), abs('b.txt'))
+
+      calls.length = 0
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain('a to b.txt at start')
+      expect(stored.get('a')?.toString()).toBe('saved while closed')
+    })
+
+    it('saves at a checkpoint the journal position read at the checkpoint before it, so a rename whose callback had not come by then is sent at the next start', async () => {
+      await start([item('a', 'a.txt')])
+      await folder.checkpoint(position())
+      renameSync(abs('a.txt'), abs('b.txt'))
+      noted('b.txt', R.newName, T)
+      // Windows calls back about a rename once it is made, and the provider
+      // is ended before it takes that callback.
+      await folder.checkpoint(position())
+
+      restart()
+      await folder.refresh()
+
+      expect(told()).toContain(`a to b.txt at ${T}`)
+      expect(Object.keys(shown())).toEqual(['b.txt'])
+    })
+
+    it('sends a rename made while closed in a folder another device renamed, where the start before stopped as it gave the folder its new id', async () => {
+      records = null
+      await start([
+        dir('dir:d', 'docs'),
+        item('a', 'a.txt', { parentId: 'dir:d' }),
+        item('b', 'b.txt', { parentId: 'dir:d' }),
+      ])
+      renameSync(abs('docs'), abs('papers'))
+      // Another device renamed docs, and the library keeps the folder under a new id.
+      library = [
+        dir('dir:x', 'other'),
+        item('a', 'a.txt', { parentId: 'dir:x' }),
+        item('b', 'b.txt', { parentId: 'dir:x' }),
+      ]
+      restart()
+      const writeRow = agreed.write.bind(agreed)
+      spyOn(agreed, 'write').mockImplementation((row) => {
+        // The batch made papers as dir:papers, and the provider stops as its row is written.
+        if (row.id === 'dir:papers') throw new Error('stopped')
+        writeRow(row)
+      })
+      await folder.refresh().catch(() => {})
+      renameSync(abs('papers/a.txt'), abs('papers/c.txt'))
+
+      restart()
+      await folder.refresh()
+
+      expect(library.find((i) => i.id === 'a')?.name).toBe('c.txt')
+      expect(Object.keys(shown()).sort()).toEqual([
+        'other',
+        'papers',
+        'papers/b.txt',
+        'papers/c.txt',
+      ])
     })
   })
 
