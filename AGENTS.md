@@ -77,7 +77,10 @@ Check the line count against the summary lines before believing it.
   `app.*`, which lives in `packages/core/src/app/` split into `namespaces/`. No `ops.*`
   and no SDK calls from an app, service, manager, or hook.
 - **DB operations** live in `packages/core/src/db/operations/` and take `(db, ...args)`.
-  The facade's `db` namespace wraps them. No SQL outside `packages/core/src/db/`.
+  The facade's `db` namespace wraps them. No SQL outside `packages/core/src/db/`,
+  apart from the Windows File Explorer provider's own state file, a separate
+  database of its own, whose queries all live in
+  `apps/desktop/native/windows/provider/agreedState.ts`.
 - **Import the most specific `@siastorage/core` subpath**: `/app`, `/stores`, `/types`,
   `/db/operations`, `/encoding/fileMetadata`. Never re-export across barrels, and never
   leave a passthrough re-export behind after a refactor.

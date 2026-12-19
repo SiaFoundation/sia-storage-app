@@ -26,7 +26,10 @@ applyTo: 'packages/core/**'
   time, for the trash's 30 days. Sync-down applies them to another device's older file
   that arrives after one (`src/db/operations/pathChanges.ts`). A shell sends what was
   changed in its folder while it was not running as one batch through
-  `app.provider.applyBatch` (`src/db/operations/providerBatch.ts`).
+  `app.provider.applyBatch` (`src/db/operations/providerBatch.ts`). The Windows shell
+  also keeps a file of its own, outside the library, with where each item was when the
+  folder and the library last agreed
+  (`apps/desktop/native/windows/provider/agreedState.ts`).
 - A device has up to two places for a file's bytes. The cache is this app's own
   folder, recorded in `fs` with one row per version. The mount is the folder a file
   manager shows, where the operating system keeps its own copy, recorded in
