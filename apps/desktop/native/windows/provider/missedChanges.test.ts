@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, setSystemTime } from 'bun:test'
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ProviderItem } from '@siastorage/core/types'
+import { MockSdk } from '@siastorage/sdk-mock'
 import {
   arrivals,
   checkMany,
@@ -15,16 +16,19 @@ import {
   world,
 } from './testing/randomPass'
 import { byPath } from './missedChanges'
+import { Callback, type CloudEvent } from './cloudFiles'
+import { checkProvider, deliveries } from './testing/randomProvider'
 
 /*
  * The missed-changes pass against a real core library (`testing/randomPass.ts`):
  * a short run of random seeds for each of its three checks (the
  * library matches the folder, it still does where a start stopped part way
  * and started again, and it ends the same whichever point of the pass
- * another device's changes arrive at), and one test for each behaviour the
- * pass is known to give where the journal's lack of names and bytes leaves a
- * choice. `bun run --cwd apps/desktop test:random <count> <from> [crash |
- * orders] [counter]` runs a long one.
+ * another device's changes arrive at), and of the provider itself
+ * (`testing/randomProvider.ts`), and one test for each behaviour the pass is known to
+ * give where the journal's lack of names and bytes leaves a choice.
+ * `bun run --cwd apps/desktop test:random <count> <from> [crash | orders |
+ * provider] [counter]` runs a long one.
  */
 
 /** A hundred seeds take a few seconds, longer on a loaded machine than bun's 5 second default. */
@@ -57,6 +61,81 @@ describe('the missed-changes pass over random sequences', () => {
     },
     SEEDS_MS,
   )
+
+  it(
+    'leaves the folder as the person left it and the library as the folder, with the provider itself running and stopped, seeds 1 to 10',
+    async () => {
+      const failed: number[] = []
+      for (let seed = 1; seed <= 10; seed++) {
+        if ((await checkProvider(seed)).fails.length > 0) failed.push(seed)
+      }
+      expect(failed).toEqual([])
+    },
+    SEEDS_MS,
+  )
+
+  it(
+    "trashes a single file on the run's other device under the name it had, seeds 1 to 20",
+    async () => {
+      let published: Record<string, unknown>[] = []
+      const inject = MockSdk.prototype.injectObject
+      const spy = spyOn(MockSdk.prototype, 'injectObject').mockImplementation(function (
+        this: MockSdk,
+        ...args: Parameters<MockSdk['injectObject']>
+      ) {
+        published.push((args[0] as { metadata: Record<string, unknown> }).metadata)
+        return inject.apply(this, args)
+      })
+      const wrong: string[] = []
+      let files = 0
+      try {
+        for (let seed = 1; seed <= 20; seed++) {
+          published = []
+          const { steps } = await checkProvider(seed)
+          const targets = steps.flatMap((s) => s.match(/^another device trashes (.*)$/)?.[1] ?? [])
+          // Each trash publishes its versions with one time, a trash before it an earlier one.
+          const trashes = new Map<unknown, Record<string, unknown>[]>()
+          for (const m of published.filter((m) => m.trashedAt)) {
+            trashes.set(m.trashedAt, [...(trashes.get(m.trashedAt) ?? []), m])
+          }
+          for (const [i, versions] of [...trashes.values()].entries()) {
+            if (versions.some((m) => m.trashedFolder)) continue
+            files++
+            const name = targets[i]?.slice(targets[i].lastIndexOf('/') + 1)
+            for (const m of versions) {
+              if (m.name !== name) wrong.push(`seed ${seed}: ${m.name} for ${targets[i]}`)
+            }
+          }
+        }
+      } finally {
+        spy.mockRestore()
+      }
+      expect(files).toBeGreaterThan(0)
+      expect(wrong).toEqual([])
+    },
+    SEEDS_MS,
+  )
+
+  it("hands the provider Windows' word that it lost a callback before the paths the watch reports, as the provider's loop does", () => {
+    const event = (path: string): CloudEvent => ({
+      type: Callback.renamed,
+      transferKey: 0n,
+      requestKey: 0n,
+      offset: 0,
+      length: 0,
+      identity: 'a\nv1',
+      path,
+    })
+    const [a, b] = [event('a.txt'), event('b.txt')]
+
+    expect(deliveries([a, b], ['a.txt', 'b.txt', 'a.txt'], 0)).toEqual([
+      { callback: b },
+      'dropped',
+      { examine: 'a.txt' },
+      { examine: 'b.txt' },
+    ])
+    expect(deliveries([a], ['a.txt'], -1)).toEqual([{ callback: a }, { examine: 'a.txt' }])
+  })
 })
 
 const T = 1_800_000_100_000
