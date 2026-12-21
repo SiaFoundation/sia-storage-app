@@ -1,7 +1,7 @@
 [
   {
     "version": "1.15.2",
-    "released": null,
+    "released": "2026-12-21",
     "items": [
       {
         "text": "Folder moves, renames, and deletions now stay in sync across devices, so old folder names do not come back.",
