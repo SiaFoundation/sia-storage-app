@@ -1,11 +1,23 @@
 {
-  "version": "0.0.3-rc.2",
+  "version": "0.0.3-rc.3",
   "sinceCandidate": {
-    "from": "0.0.3-rc.1",
+    "from": "0.0.3-rc.2",
     "items": [
       {
-        "text": "Updated the light theme so the Sia Storage logo keeps its colours.",
+        "text": "Activity now shows when files were actually added or updated on your other devices, incoming files follow folder changes more reliably, and waiting for sign-in approval now gives easier retry and copy options.",
         "platforms": ["macos", "windows"]
+      },
+      {
+        "text": "On macOS, signing out no longer leaves an empty Finder folder behind.",
+        "platforms": ["macos"]
+      },
+      {
+        "text": "On Windows with scaled displays, the status popover and app window now stay within the screen.",
+        "platforms": ["macos", "windows"]
+      },
+      {
+        "text": "On Windows, Sia Storage now installs for your account without administrator prompts, keeps itself up to date, adds your library folder in File Explorer, and is signed by the Sia Foundation.",
+        "platforms": ["windows"]
       }
     ]
   },
@@ -13,28 +25,24 @@
     "from": "0.0.2",
     "items": [
       {
-        "text": "On Windows, try a standard install without administrator access and confirm your library appears in File Explorer, auto-updates stay working, and app signing is shown correctly.",
-        "platforms": ["windows"]
-      },
-      {
-        "text": "On macOS, test starting offline, reconnecting, and saving in Finder while disconnected to confirm sign-in and uploads recover cleanly with clearer status.",
+        "text": "On macOS, signing in and saving from the Finder folder now recover better when your Mac starts offline or the app restarts, with clearer status and fewer false interruptions during large libraries.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, verify the Finder folder recovers after an app restart and stays responsive during long syncs.",
+        "text": "On macOS, repeated saves now upload in a steadier way so rapid edits send fewer unnecessary versions while still uploading promptly when needed.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, repeatedly edit the same file and confirm uploads are batched more smoothly while preserving the newest save and version history.",
+        "text": "On macOS, folder moves and renames, shared links, and version history now stay more accurate, including how replaced versions are kept and restored.",
         "platforms": ["macos"]
       },
       {
-        "text": "On macOS, test folder moves, renames, shared links, and restoring older versions to confirm the expected file version is kept across devices.",
-        "platforms": ["macos"]
-      },
-      {
-        "text": "Check the light theme to confirm the Sia Storage logo keeps its colours.",
+        "text": "Activity timing is more accurate for files added or edited on other devices, incoming files better follow folder changes, sign-in approval is easier to retry, the light theme logo keeps its colours, and on scaled Windows displays the status popover and app window stay on screen.",
         "platforms": ["macos", "windows"]
+      },
+      {
+        "text": "On Windows, Sia Storage now installs for your account without administrator prompts, keeps itself up to date, adds your library folder in File Explorer, and is signed by the Sia Foundation.",
+        "platforms": ["windows"]
       }
     ]
   }
