@@ -284,6 +284,103 @@ describe('compare, before comparing', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('keeps a batch sent again whose retag Windows refused for the next start, where the same pass sends another change', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'state-diff-'))
+    const agreed = openAgreedState(join(dir, 'agreed.db'))
+    try {
+      agreed.adopt('library')
+      for (const r of startRows()) agreed.write(r)
+      const again: ProviderBatch = { files: [{ id: 'c', to: 'c2.txt', at: 30 }], folders: [] }
+      agreed.setSent({ batch: again, rows: [{ id: 'c', to: 'c2.txt' }] })
+      // c was renamed before the stop, and a after it.
+      const items = withPaths(
+        change('11', { name: 'a2.txt' })(change('13', { name: 'c2.txt' })(startItems())),
+      )
+      // The library keeps c under another id at its new path, so its
+      // placeholder must take that id, and a program holds c open.
+      const listed = [
+        { id: 'dir:d', name: 'docs', parentId: null },
+        { id: 'a', name: 'a.txt', parentId: 'dir:d' },
+        { id: 'b', name: 'b.txt', parentId: 'dir:d' },
+        { id: 'c-kept', name: 'c2.txt', parentId: null, contentVersion: 'v-c' },
+      ] as ProviderItem[]
+      const sent: ProviderBatch[] = []
+
+      await sendMissedChanges({
+        agreed,
+        started: 50,
+        folder: () => ({ root: ROOT, items: new Map(items.map((i) => [i.ref, i])) }),
+        journal: async () => new Map([['11', { renamed: 40 }]]),
+        list: async () =>
+          listed.map((i) => (i.id === 'a' && sent.length > 1 ? { ...i, name: 'a2.txt' } : i)),
+        applyBatch: async (batch) => {
+          sent.push(batch)
+          return { files: batch.files.map(() => 'applied') }
+        },
+        put: async () => {
+          throw new Error('nothing to put')
+        },
+        retag: () => false,
+      })
+
+      expect(sent).toEqual([
+        again,
+        { files: [{ id: 'a', to: 'docs/a2.txt', at: 40 }], folders: [] },
+      ])
+      expect(agreed.sent()?.batch.files).toContainEqual({ id: 'c', to: 'c2.txt', at: 30 })
+      expect(agreed.sent()?.rows).toContainEqual({ id: 'c', to: 'c2.txt' })
+      expect(agreed.get('a')).toMatchObject({ name: 'a2.txt', state: 'placed' })
+    } finally {
+      agreed.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('sends no older move of a file whose retag Windows refused at the start before, where the file was moved again while closed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'state-diff-'))
+    const agreed = openAgreedState(join(dir, 'agreed.db'))
+    try {
+      agreed.adopt('library')
+      for (const r of startRows()) agreed.write(r)
+      const again: ProviderBatch = { files: [{ id: 'c', to: 'c2.txt', at: 30 }], folders: [] }
+      agreed.setSent({ batch: again, rows: [{ id: 'c', to: 'c2.txt' }] })
+      const items = withPaths(change('13', { name: 'c3.txt' })(startItems()))
+      const sent: ProviderBatch[] = []
+      let retags = 0
+
+      await sendMissedChanges({
+        agreed,
+        started: 50,
+        folder: () => ({ root: ROOT, items: new Map(items.map((i) => [i.ref, i])) }),
+        journal: async () => new Map([['13', { renamed: 40 }]]),
+        // The library keeps c under another id where the batch moves it.
+        list: async () =>
+          [
+            { id: 'dir:d', name: 'docs', parentId: null },
+            { id: 'a', name: 'a.txt', parentId: 'dir:d' },
+            { id: 'b', name: 'b.txt', parentId: 'dir:d' },
+            { id: 'c-kept', name: sent.length > 1 ? 'c3.txt' : 'c2.txt', parentId: null },
+          ].map((i) => ({ ...i, contentVersion: 'v-c' })) as ProviderItem[],
+        applyBatch: async (batch) => {
+          sent.push(batch)
+          return { files: batch.files.map(() => 'applied') }
+        },
+        put: async () => {
+          throw new Error('nothing to put')
+        },
+        // A program holds c open at the resend and has closed it by the move after.
+        retag: () => retags++ > 0,
+      })
+
+      expect(sent).toEqual([again, { files: [{ id: 'c', to: 'c3.txt', at: 40 }], folders: [] }])
+      expect(agreed.sent()).toBeNull()
+      expect(agreed.get('c-kept')).toMatchObject({ name: 'c3.txt', state: 'placed' })
+    } finally {
+      agreed.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('sendMissedChanges', () => {

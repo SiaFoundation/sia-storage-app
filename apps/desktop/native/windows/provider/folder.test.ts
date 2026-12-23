@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
+import * as fsp from 'node:fs/promises'
 import {
   existsSync,
   mkdirSync,
@@ -4403,12 +4404,22 @@ describe('the File Explorer folder', () => {
       expect(told()).toContain(`a deleted at ${T}`)
     })
 
-    it('saves the journal position past a folder it could not read at two starts in a row, and sends a delete made in it once it can', async () => {
-      await start([dir('dir:d', 'docs'), item('a', 'a.txt', { parentId: 'dir:d' })])
+    it('saves the journal position past a folder it could not read at two starts in a row, and sends a delete, a move into it, and a move into it followed by a delete made in it once it can, without placing any of the files again', async () => {
+      await start([
+        dir('dir:d', 'docs'),
+        item('a', 'a.txt', { parentId: 'dir:d' }),
+        item('m', 'm.txt'),
+        item('g', 'g.txt'),
+      ])
       await folder.checkpoint(position())
       const saved = agreed.position()
       noted('docs/a.txt', R.delete, T)
       rmSync(abs('docs/a.txt'))
+      renameSync(abs('m.txt'), abs('docs/m.txt'))
+      noted('docs/m.txt', R.newName, T + 1)
+      // Moved in and deleted with no journal records, as after a gap.
+      renameSync(abs('g.txt'), abs('docs/g.txt'))
+      rmSync(abs('docs/g.txt'))
       fs.chmodSync(abs('docs'), 0o000)
       try {
         restart()
@@ -4419,6 +4430,7 @@ describe('the File Explorer folder', () => {
         await folder.refresh()
         await folder.checkpoint(position())
         expect(agreed.position()).toEqual(position())
+        expect(existsSync(abs('m.txt'))).toBe(false)
       } finally {
         fs.chmodSync(abs('docs'), 0o755)
       }
@@ -4428,6 +4440,10 @@ describe('the File Explorer folder', () => {
       await folder.refresh()
 
       expect(told().join('\n')).toContain('a deleted at')
+      expect(told().join('\n')).toContain('m to docs/m.txt at')
+      expect(told().join('\n')).toContain('g deleted at')
+      expect(readdirSync(root).sort()).toEqual(['docs'])
+      expect(readdirSync(abs('docs'))).toEqual(['m.txt'])
     })
 
     it('trashes a file sent to the Recycle Bin while closed at the time it left, where it is put back after the start read the folder', async () => {
@@ -4996,6 +5012,33 @@ describe('the File Explorer folder', () => {
       await settled()
       expect(agreed.position()).toEqual(position())
       fails.delete('create')
+      calls.length = 0
+      restart()
+      await folder.refresh()
+
+      expect(told().join('\n')).toContain('create file a.txt at')
+      expect(stored.get('a')?.toString()).toBe('saved while closed')
+    })
+
+    it('saves the journal position past a file it could not read at two starts in a row, and sends its save at the start that can', async () => {
+      await start([item('a', 'a.txt'), item('c', 'c.txt')])
+      await read('a', 'a.txt', 'old!')
+      write('a.txt', 'saved while closed')
+      // Journal records for another file only, so the scan alone finds the save.
+      noted('c.txt', R.write, T)
+      const saved = agreed.position()
+      const copy = spyOn(fsp, 'copyFile').mockImplementation((() =>
+        Promise.reject(Object.assign(new Error('The file is in use'), { code: 'EBUSY' }))) as never)
+
+      restart()
+      await folder.refresh()
+      await settled()
+      expect(agreed.position()).toEqual(saved)
+      restart()
+      await folder.refresh()
+      await settled()
+      expect(agreed.position()).toEqual(position())
+      copy.mockRestore()
       calls.length = 0
       restart()
       await folder.refresh()

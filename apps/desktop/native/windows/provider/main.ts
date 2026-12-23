@@ -37,6 +37,7 @@ import { compileShim, connectCloudFiles, takeWaiting } from './cloudFiles'
 import { createFolder, prune } from './folder'
 import { currentPosition, openJournal } from './journal'
 import { openAgreedState } from './agreedState'
+import { nextRetryMs } from './retry'
 import { registerSyncRoot, syncRootRegistered, unregisterSyncRoot } from './syncRoot'
 import { type SyncRoot, teardown } from './teardown'
 
@@ -48,12 +49,6 @@ const POLL_MS = 10
  */
 const QUIET_MS = 500
 const CHANGES_POLL_MS = 1000
-/**
- * The longest wait between passes that fail in a row, as while the daemon
- * refuses what was done in the folder while the app was closed, each try
- * of which lists the library and walks the folder.
- */
-const RETRY_MAX_MS = 60_000
 /**
  * How often the change journal's position is saved while the folder is
  * quiet. A change made in the folder since the last save is read back from
@@ -165,8 +160,10 @@ async function serve(root: string, mountId: string, name: string, icon: string):
   let failing = false
   let retryMs = CHANGES_POLL_MS
   for (;;) {
+    let reached = false
     try {
       link = await holdMountLink(socket, folder.answer)
+      reached = true
       // The app can have a killed daemon running again before the next poll
       // below, so no call fails, and only the old link ending says the new
       // daemon has none.
@@ -204,7 +201,7 @@ async function serve(root: string, mountId: string, name: string, icon: string):
       // gets through its rebuild.
       if (!failing) failed('pass_failed')(e)
       failing = true
-      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
+      retryMs = nextRetryMs(retryMs, CHANGES_POLL_MS, reached)
     }
     link?.close()
     await Bun.sleep(retryMs)

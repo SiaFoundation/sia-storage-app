@@ -97,7 +97,7 @@ import {
   readSince,
   type ChangeJournal,
 } from './journal'
-import type { Row, AgreedState } from './agreedState'
+import { type Row, type AgreedState, rowPaths } from './agreedState'
 import type { FolderSnapshot, FolderNode, Put } from './stateDiff'
 
 /** Bytes asked of the daemon per call. Each transfer restarts the system's 60 second fetch timeout. */
@@ -1545,6 +1545,7 @@ export function createFolder({
     waitingBefore = new Set(agreed.waiting())
     unput.clear()
     unputPaths.clear()
+    unseenPaths.clear()
     lastCheckpoint = undefined
     // Read before the folder is, so a change made while this works, whose
     // callback waits for it, is read from the journal again at the next start.
@@ -1670,7 +1671,23 @@ export function createFolder({
         if (!listed.has(row.id) && !byId.has(row.id)) agreed.drop(row.id)
       }
       await removeAll([...byId.values()].filter((entry) => !listed.has(entry.id)))
-      await applyKeeping(items)
+      // While a folder cannot be read, a file placed before that is not found
+      // can be in it, still there or moved there. Placing it again would make
+      // a second copy at the library's path, and would mark its row as not
+      // placed, so a delete made in that folder would come back once it can be
+      // read. The start that reads the folder compares those rows instead,
+      // and their paths are held back with the folder's, since one moved in
+      // and deleted there with no journal record, as after a gap, is under
+      // neither the folder's path nor any path the folder shows.
+      const pathOf = rowPaths(agreed.all())
+      const unseen = (item: ProviderItem) => {
+        const row = agreed.get(item.id)
+        if (row?.state !== 'placed' || row.ref === '' || seen.items.has(row.ref)) return false
+        const path = pathOf(row)
+        if (path !== undefined) unseenPaths.add(path)
+        return true
+      }
+      await applyKeeping(seen.unreadable?.length ? items.filter((item) => !unseen(item)) : items)
     })
     await scan()
     if (reached && !outstanding()) agreed.savePosition(reached, heldBack())
@@ -1912,8 +1929,11 @@ export function createFolder({
   /** The library's folder at each path a put of this start reached, by `key`. */
   const putFolders = new Map<string, ProviderItem>()
 
-  /** The paths whose last examine failed, which can hold a change not sent. */
-  const failing = new Set<string>()
+  /**
+   * The paths whose last examine failed, which can hold a change not sent,
+   * by `key`, each with '/' as `savePosition` takes it.
+   */
+  const failing = new Map<string, string>()
 
   /**
    * The paths of the files whose put failed at the last start, each with the
@@ -1922,6 +1942,8 @@ export function createFolder({
   const unput = new Map<string, string>()
   /** The same files by their paths with '/', as `savePosition` takes them. */
   const unputPaths = new Set<string>()
+  /** The paths of the placed files this start did not place, since they can be in a folder it could not read. */
+  const unseenPaths = new Set<string>()
   /**
    * Whether the file at `rel` still holds bytes whose put failed at the last
    * start. They wait for the next start, which sends them with their journal
@@ -1942,34 +1964,40 @@ export function createFolder({
 
   /** The paths that held the position back at the last start that finished, read when this one began. */
   let waitingBefore = new Set<string>()
-  /** The paths that hold the position back now: those that could not be read, and the files whose put failed. */
-  const heldBack = () => [...(seen.unreadable ?? []), ...unputPaths]
+  /**
+   * The paths that hold the position back now: those that could not be read,
+   * the files not placed because of them, the files whose put failed, and
+   * the paths whose examine failed.
+   */
+  const heldBack = () => [
+    ...(seen.unreadable ?? []),
+    ...unseenPaths,
+    ...unputPaths,
+    ...failing.values(),
+  ]
 
   /**
    * Whether a change made here may not be in the rows, so the journal
    * position up to now is not saved and the next start reads the journal
-   * from before it: a rename or delete on hold, one the daemon refused, a
-   * path whose examine failed, or a path first found unreadable, or a file
-   * whose put first failed, at this start. One that held it at the start
-   * before too does not, since a folder that never becomes readable or a
-   * file the daemon always refuses would hold it for good, and the journal
-   * would then be read from further back at every start until Windows had
-   * dropped the records. The position is saved with that path instead
-   * (`skipped`), and the start that gets past it compares all that is
-   * under it.
+   * from before it: a rename or delete on hold, one the daemon refused, or a
+   * path first found unreadable, whose examine first failed, or whose put
+   * first failed, at this start. One that held it at the start before too
+   * does not, since a folder that never becomes readable, a file another
+   * program always holds open, or a file the daemon always refuses would
+   * hold it for good, and the journal would then be read from further back
+   * at every start until Windows had dropped the records. The position is
+   * saved with that path instead (`skipped`), and the start that gets past
+   * it compares all that is under it.
    */
   const outstanding = () =>
-    queue.length > 0 ||
-    refused ||
-    failing.size > 0 ||
-    heldBack().some((path) => !waitingBefore.has(path))
+    queue.length > 0 || refused || heldBack().some((path) => !waitingBefore.has(path))
 
   async function tried(rel: string): Promise<void> {
     try {
       await examine(rel)
       failing.delete(key(rel))
     } catch (e) {
-      failing.add(key(rel))
+      failing.set(key(rel), rel.split(sep).join('/'))
       throw e
     }
   }
