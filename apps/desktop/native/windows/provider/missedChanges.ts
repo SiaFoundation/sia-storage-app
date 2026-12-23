@@ -79,9 +79,13 @@ export async function sendMissedChanges(deps: MissedChangesDeps): Promise<boolea
   let sent = false
   const folder = deps.folder()
   const again = agreed.sent()
+  // What of the batch sent again waits for a retag, which the rest of the
+  // pass keeps in the saved batch beside its own.
+  let held: SentBatch | null = null
   if (again) {
     await deps.applyBatch(again.batch)
-    commit(agreed, again, await deps.list(), folder, deps.retag)
+    held = commit(agreed, again, await deps.list(), folder, deps.retag)
+    agreed.setSent(held)
     sent = true
   }
   const savedPut = agreed.savedPut()
@@ -98,8 +102,11 @@ export async function sendMissedChanges(deps: MissedChangesDeps): Promise<boolea
   if (folder.root) agreed.setRootRef(folder.root)
   if (plan === 'reset' || plan === 'rebuild') return sent
   const { batch, rows: changed } = plan
+  // An entry this pass sends for a file replaces its held one, which sent
+  // again at the next start would move the file back to where it was.
+  if (held) held = without(held, new Set(batch.files.map((f) => f.id)))
   if (batch.files.length + batch.folders.length > 0) {
-    agreed.setSent({ batch, rows: changed })
+    agreed.setSent(joined(held, { batch, rows: changed }))
     const { files } = await deps.applyBatch(batch)
     const count = (outcome: string) => files.filter((a) => a === outcome).length
     logger.info('folder', 'missed_changes_sent', {
@@ -108,10 +115,12 @@ export async function sendMissedChanges(deps: MissedChangesDeps): Promise<boolea
       newer: count('newer'),
       missing: count('missing'),
     })
-    commit(agreed, { batch, rows: changed }, await deps.list(), folder, deps.retag)
+    const refused = commit(agreed, { batch, rows: changed }, await deps.list(), folder, deps.retag)
+    agreed.setSent(joined(held, refused))
     sent = true
   } else if (changed.length > 0) {
-    commit(agreed, { batch, rows: changed }, await deps.list(), folder, deps.retag)
+    const refused = commit(agreed, { batch, rows: changed }, await deps.list(), folder, deps.retag)
+    agreed.setSent(joined(held, refused))
   }
   for (const put of plan.puts) {
     const { path, at } = put
@@ -149,14 +158,15 @@ function placed(item: ProviderItem, { ref, born }: { ref: string; born: string }
 
 /**
  * Writes where each row a batch changed ends up, by the library's folder at
- * its path, and drops the batch saved for a resend. A folder on the way the
- * rows do not have, as one made while the provider was not running, gets a
- * pending row with the reference number of the folder at that path in
- * `folder`, or none where it is gone since. The rebuild after the pass
- * places it. Until then a start after a stop compares everything in it, as
- * for a folder with no row, and reaches the files in it the pass had not put
- * yet. A row whose folder the library does not list is dropped, and the
- * rebuild that follows writes it.
+ * its path, and answers the part of the batch to send again at the next
+ * start, or null where there is none. A folder on the way the rows do not
+ * have, as one made while the provider was not running, gets a pending row
+ * with the reference number of the folder at that path in `folder`, or none
+ * where it is gone since. The rebuild after the pass places it. Until then a
+ * start after a stop compares everything in it, as for a folder with no row,
+ * and reaches the files in it the pass had not put yet. A row whose folder
+ * the library does not list is dropped, and the rebuild that follows writes
+ * it.
  *
  * The library keeps a file the batch moved under another id where another
  * device's later version stayed at the old path with the file's id. The
@@ -175,7 +185,7 @@ function commit(
   items: ProviderItem[],
   folder: FolderSnapshot,
   retag: MissedChangesDeps['retag'],
-): void {
+): SentBatch | null {
   const paths = byPath(items)
   const here = new Map<string, FolderNode>()
   for (const item of folder.items.values()) if (item.directory) here.set(item.path, item)
@@ -220,11 +230,13 @@ function commit(
   // The old id's row goes after the new one is written and the placeholder
   // retagged, so a stop between them leaves the file a row that the batch
   // sent again finds. Windows refuses the retag of a file a program holds
-  // open, and the rows and the batch then stay as they were, so the next
-  // start sends the batch again and tries the retag once more. A row under
-  // the new id would name a placeholder that still serves the old id's bytes.
-  let refused = false
-  for (const { id, to } of sent.batch.files) {
+  // open, and the row then keeps the old id and the file's entry is answered,
+  // so the next start sends it again and tries the retag once more. A row
+  // under the new id would name a placeholder that still serves the old id's
+  // bytes.
+  const refused: ProviderBatch['files'] = []
+  for (const entry of sent.batch.files) {
+    const { id, to } = entry
     const row = agreed.get(id)
     const there = to === null ? undefined : paths.get(to)
     if (!row || row.directory || row.state !== 'placed' || !there || there.id === id) continue
@@ -237,10 +249,28 @@ function commit(
     }
     if (before) agreed.write(before)
     else agreed.drop(there.id)
-    refused = true
+    refused.push(entry)
   }
   reparentToRemadeFolders(agreed, items, paths)
-  if (!refused) agreed.setSent(null)
+  if (refused.length === 0) return null
+  const ids = new Set(refused.map((f) => f.id))
+  return { batch: { files: refused, folders: [] }, rows: sent.rows.filter((r) => ids.has(r.id)) }
+}
+
+/** `held` without the entries and rows of the files in `ids`, or null where none is left. */
+function without(held: SentBatch, ids: ReadonlySet<string>): SentBatch | null {
+  const files = held.batch.files.filter((f) => !ids.has(f.id))
+  if (files.length === 0) return null
+  return { batch: { files, folders: [] }, rows: held.rows.filter((r) => !ids.has(r.id)) }
+}
+
+/** The batch to save for a resend, from a part held from the batch sent again and one this pass sent. */
+function joined(held: SentBatch | null, next: SentBatch | null): SentBatch | null {
+  if (!held || !next) return held ?? next
+  return {
+    batch: { files: [...held.batch.files, ...next.batch.files], folders: next.batch.folders },
+    rows: [...held.rows, ...next.rows],
+  }
 }
 
 /**

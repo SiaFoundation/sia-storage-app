@@ -288,6 +288,29 @@ describe('the rows the folder keeps between runs', () => {
     expect(agreed.deleted('9')?.id).toBe('a')
   })
 
+  it('saves a journal position only together with the paths it skipped, so a write refused part way leaves the previous position, and a file that cannot take it at all leaves the run going', () => {
+    agreed.savePosition({ journal: '1', usn: '100' }, ['old'])
+    // Another connection makes the file refuse the skipped paths, as a stop
+    // between the two writes would leave them unwritten.
+    const other = new Database(path())
+    other.run(
+      "CREATE TRIGGER refuse_skipped BEFORE INSERT ON meta WHEN NEW.key = 'skipped' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    other.close()
+
+    agreed.savePosition({ journal: '1', usn: '200' }, ['new'])
+    agreed.close()
+    agreed = openAgreedState(path())
+
+    expect([agreed.position(), agreed.skipped()]).toEqual([{ journal: '1', usn: '100' }, ['old']])
+    const dropped = new Database(path())
+    dropped.run('DROP TABLE meta')
+    dropped.close()
+    // A read after the drop has this connection load the schema without the table.
+    expect(agreed.position()).toBeNull()
+    expect(() => agreed.savePosition({ journal: '1', usn: '300' }, [])).not.toThrow()
+  })
+
   it('keeps the root, the position, a batch sent and a file being sent beside the rows, and drops them with the rows', () => {
     const sent = { batch: { files: [], folders: [{ from: 'A', to: null, at: 5000 }] }, rows: [] }
     const savedPut = { ref: '7', born: '1', path: 'Docs/a.txt', at: 5000, size: 12, version: 'v2' }

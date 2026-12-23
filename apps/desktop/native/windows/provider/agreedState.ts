@@ -455,8 +455,15 @@ export function openAgreedState(
     position: () => readSetting('position') ?? null,
     savePosition(position, skipped) {
       commit()
-      writeSetting('position', position)
-      writeSetting('skipped', skipped)
+      // One transaction, since a position saved without its skipped paths
+      // would have the next start read past changes made under them.
+      attempt(() => {
+        const put = db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+        db.transaction(() => {
+          put.run('position', JSON.stringify(position))
+          put.run('skipped', JSON.stringify(skipped))
+        })()
+      })
     },
     skipped: () => readSetting('skipped') ?? [],
     waiting: () => readSetting('waiting') ?? [],
